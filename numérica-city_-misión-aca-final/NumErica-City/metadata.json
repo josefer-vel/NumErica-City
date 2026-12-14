@@ -1,0 +1,6 @@
+{
+  "name": "Numérica City: Misión ACA Final",
+  "description": "Videojuego educativo 2D isométrico de Análisis Numérico para +200 estudiantes con 4 misiones matemáticas, informe PDF para Cdigital, plantillas Excel y panel docente con temporizador de 3 semanas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
