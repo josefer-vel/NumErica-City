@@ -42,7 +42,7 @@ const DEFAULT_SETTINGS: ActivitySettings = {
   endDate: new Date(Date.now() + 21 * 24 * 60 * 60 * 1000).toISOString(),
   isExpired: false,
   isLocked: false,
-  teacherEmail: 'jose_velandia@cun.edu.co',
+  teacherEmail: 'docente@example.invalid',
   updatedAt: new Date().toISOString(),
 };
 

@@ -27,7 +27,7 @@ db.exec(`
     is_active INTEGER NOT NULL DEFAULT 1,
     start_date TEXT NOT NULL,
     duration_days INTEGER NOT NULL DEFAULT 21,
-    teacher_email TEXT NOT NULL DEFAULT 'jose_velandia@cun.edu.co',
+    teacher_email TEXT NOT NULL DEFAULT 'docente@example.invalid',
     updated_at TEXT NOT NULL
   );
 
@@ -95,7 +95,7 @@ if (!existingSettings) {
   const nowIso = new Date().toISOString();
   db.prepare(
     'INSERT INTO settings (id, is_active, start_date, duration_days, teacher_email, updated_at) VALUES (1, 1, ?, 21, ?, ?)'
-  ).run(nowIso, 'jose_velandia@cun.edu.co', nowIso);
+  ).run(nowIso, 'docente@example.invalid', nowIso);
 }
 
 export function getActivitySettings() {
