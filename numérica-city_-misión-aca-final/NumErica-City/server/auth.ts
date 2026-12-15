@@ -59,12 +59,34 @@ export function verifyPasscodeHash(passcode: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, storedBuf);
 }
 
+function deriveStudentSecret(passcode: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => crypto.scrypt(passcode, salt, 64, (err, key) => err ? reject(err) : resolve(key)));
+}
+
+export async function hashStudentPasscode(passcode: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `${salt}:${(await deriveStudentSecret(passcode, salt)).toString('hex')}`;
+}
+
+export async function verifyStudentPasscode(passcode: string, stored: string): Promise<boolean> {
+  const [salt, hex] = stored.split(':');
+  if (!salt || !/^[a-f0-9]{128}$/.test(hex || '')) return false;
+  return crypto.timingSafeEqual(await deriveStudentSecret(passcode, salt), Buffer.from(hex, 'hex'));
+}
+
 export function getTeacherAuthStatus(): { envConfigured: boolean; needsSetup: boolean } {
+  const envConfigured = Boolean(process.env.TEACHER_PASSCODE && process.env.TEACHER_PASSCODE.length >= 12);
   const row = db.prepare('SELECT id FROM admin_credentials WHERE id = 1').get();
-  return { envConfigured: false, needsSetup: !row };
+  return { envConfigured, needsSetup: !envConfigured && !row };
 }
 
 export function verifyTeacherPasscode(candidate: string): boolean {
+  const configured = process.env.TEACHER_PASSCODE;
+  if (configured && configured.length >= 12) {
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = crypto.createHash('sha256').update(configured).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
   const row = db.prepare('SELECT passcode_hash FROM admin_credentials WHERE id = 1').get() as
     | { passcode_hash: string }
     | undefined;

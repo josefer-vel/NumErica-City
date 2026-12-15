@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const configuredData = process.env.NUMERICA_DATA_DIR?.trim();
+if (configuredData && !path.isAbsolute(configuredData)) throw new Error('NUMERICA_DATA_DIR debe ser una ruta absoluta.');
+export const DATA_DIR = configuredData || path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
 
 const dbPath = path.resolve(DATA_DIR, 'numerica_city.db');
 export const db = new DatabaseSync(dbPath);
@@ -14,7 +16,7 @@ export const db = new DatabaseSync(dbPath);
 // High-concurrency SQLite optimization for 200+ simultaneous users
 db.exec(`
   PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = NORMAL;
+  PRAGMA synchronous = FULL;
   PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 `);
@@ -54,6 +56,11 @@ db.exec(`
     last_active_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS student_credentials (
+    student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+    passcode_hash TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_students_group ON students(group_code);
   CREATE INDEX IF NOT EXISTS idx_students_code ON students(institutional_code);
 
@@ -78,6 +85,8 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_submissions_student ON submissions(student_id);
+  CREATE INDEX IF NOT EXISTS idx_submissions_image ON submissions(geogebra_image_ref);
+  CREATE INDEX IF NOT EXISTS idx_submissions_excel ON submissions(excel_file_ref);
 `);
 
 // Initialize default 3-week (21 days) window if settings row doesn't exist

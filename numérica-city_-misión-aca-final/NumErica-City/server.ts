@@ -2,13 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   getTeacherAuthStatus,
   hashPasscode,
+  hashStudentPasscode,
+  verifyStudentPasscode,
+  verifyToken,
   requireAuth,
   signToken,
   verifyTeacherPasscode,
@@ -18,9 +21,12 @@ import { db, getActivitySettings, UPLOADS_DIR } from './server/db.ts';
 import { validateCheckpoint } from './src/lib/mathValidation.ts';
 import type { AvatarId, CheckpointSubmission, PeerPlayer, StudentProfile, TeacherStudentRow } from './src/types.ts';
 
-dotenv.config();
-
-const PORT = 3000;
+if (process.env.NODE_ENV === 'production' &&
+    (!process.env.NUMERICA_DATA_DIR || (process.env.SESSION_SECRET?.trim().length ?? 0) < 32 ||
+     (process.env.TEACHER_PASSCODE?.length ?? 0) < 12)) {
+  throw new Error('Configura un directorio de datos persistente y credenciales privadas antes de arrancar en producción.');
+}
+const PORT = Number(process.env.PORT || 3000);
 const VALID_AVATARS = new Set<string>(['explorer', 'scientist', 'engineer', 'analyst']);
 
 function sanitizeString(input: unknown, maxLen: number): string {
@@ -181,7 +187,7 @@ function saveBase64Upload(
   const targetPath = path.resolve(UPLOADS_DIR, safeFilename);
   if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) return null;
 
-  fs.writeFileSync(targetPath, buffer);
+  fs.writeFileSync(targetPath, buffer, { mode: 0o600 });
   return { filename: safeFilename, refUrl: `/api/uploads/${safeFilename}` };
 }
 
@@ -190,110 +196,157 @@ async function startServer() {
   app.use(express.json({ limit: '8mb' }));
 
   const httpServer = createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 4096, perMessageDeflate: false });
 
-  // Active multiplayer state for 200+ concurrent players
-  const onlinePlayers = new Map<string, { ws: WebSocket; player: PeerPlayer; role: 'student' | 'teacher' }>();
+  // Keep one public snapshot for reconnects; send incremental changes thereafter.
+  type VisiblePlayer = [string, number, number, number];
+  type Online = { ws: WebSocket; player: PeerPlayer; role: 'student' | 'teacher'; exp: number; seq: number; visible: Map<string, VisiblePlayer> };
+  const onlinePlayers = new Map<string, Online>();
+  const studentConnections = new Map<string, string>();
+  let rosterDirty = false;
+  let lastCount = 0;
+  const CLOSE_RADIUS_SQ = 36;
+  const MAX_VISIBLE_PEERS = 24;
+  const currentPeers = () => Array.from(onlinePlayers.values()).filter(e => e.role === 'student').map(e => e.player);
+  const jsonEvent = (event: string, data: unknown) => JSON.stringify({ event, data });
 
+  function send(ws: WebSocket, payload: string) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (ws.bufferedAmount > 512 * 1024) {
+      // Terminate rather than waiting for a close frame behind a slow client's queue.
+      ws.terminate();
+      return;
+    }
+    ws.send(payload, err => { if (err) ws.terminate(); });
+  }
   function broadcastAll(event: string, data: unknown) {
-    const payload = JSON.stringify({ event, data });
-    for (const entry of onlinePlayers.values()) {
-      if (entry.ws.readyState === WebSocket.OPEN) {
-        entry.ws.send(payload);
-      }
-    }
+    const payload = jsonEvent(event, data);
+    for (const e of onlinePlayers.values()) send(e.ws, payload);
   }
-
   function broadcastTeachers(event: string, data: unknown) {
-    const payload = JSON.stringify({ event, data });
-    for (const entry of onlinePlayers.values()) {
-      if (entry.role === 'teacher' && entry.ws.readyState === WebSocket.OPEN) {
-        entry.ws.send(payload);
+    const payload = jsonEvent(event, data);
+    for (const e of onlinePlayers.values()) if (e.role === 'teacher') send(e.ws, payload);
+  }
+  function disconnect(id: string) {
+    const e = onlinePlayers.get(id);
+    if (!e) return;
+    onlinePlayers.delete(id);
+    if (e.role === 'student' && studentConnections.get(e.player.id) === id) {
+      studentConnections.delete(e.player.id);
+      rosterDirty = true;
+    }
+  }
+  function asPosition(p: PeerPlayer): VisiblePlayer { return [p.id, p.posX, p.posY, p.completedCount]; }
+  function nearby(e: Online, peers: PeerPlayer[]) {
+    if (e.role !== 'student') return [];
+    const own = e.player;
+    const candidates: {p: PeerPlayer; rank: number}[] = [];
+    for (const p of peers) {
+      if (p.id === own.id) continue;
+      const dsq = (p.posX - own.posX) ** 2 + (p.posY - own.posY) ** 2;
+      const teammate = Boolean(own.groupCode && p.groupCode === own.groupCode);
+      if (teammate || dsq <= CLOSE_RADIUS_SQ) {
+        // Keep teammates, then prioritize nearby avatars. A small bias avoids boundary flicker.
+        candidates.push({p, rank: dsq - (teammate ? 10000 : 0) - (e.visible.has(p.id) ? .30 : 0)});
+      }
+    }
+    candidates.sort((a,b) => a.rank - b.rank || a.p.id.localeCompare(b.p.id));
+    return candidates.slice(0,MAX_VISIBLE_PEERS).map(x=>x.p);
+  }
+  function snapshot(e: Online) {
+    const players = nearby(e, currentPeers());
+    e.visible = new Map(players.map(p => [p.id, asPosition(p)]));
+    send(e.ws, jsonEvent('players:sync', { seq: e.seq, players, count: studentConnections.size }));
+  }
+  function flush() {
+    if (!rosterDirty) return;
+    rosterDirty = false;
+    const peers = currentPeers();
+    const count = studentConnections.size;
+    const countChanged = count !== lastCount;
+    lastCount = count;
+    const headcount = countChanged ? jsonEvent('players:count',{ count }) : '';
+    for (const e of onlinePlayers.values()) {
+      if (e.role === 'teacher') { if (headcount) send(e.ws, headcount); continue; }
+      const next = new Map<string, VisiblePlayer>();
+      const joined: PeerPlayer[] = [], moved: VisiblePlayer[] = [], left: string[] = [];
+      for (const p of nearby(e, peers)) {
+        const x = asPosition(p);
+        next.set(p.id, x);
+        const old = e.visible.get(p.id);
+        if (!old) joined.push(p);
+        else if (old[1] !== x[1] || old[2] !== x[2] || old[3] !== x[3]) moved.push(x);
+      }
+      for (const id of e.visible.keys()) if (!next.has(id)) left.push(id);
+      e.visible = next;
+      if (joined.length || moved.length || left.length || countChanged) {
+        send(e.ws, jsonEvent('players:delta',{ seq: ++e.seq, count, joined, moved, left }));
       }
     }
   }
-
-  // Periodic compact snapshot broadcast for smooth 200-player presence without flooding
+  setInterval(flush, 250).unref();
   setInterval(() => {
-    const peers: PeerPlayer[] = [];
-    for (const entry of onlinePlayers.values()) {
-      if (entry.role === 'student') {
-        peers.push(entry.player);
-      }
-    }
-    const payload = JSON.stringify({ event: 'players:sync', data: peers });
-    for (const entry of onlinePlayers.values()) {
-      if (entry.ws.readyState === WebSocket.OPEN) {
-        entry.ws.send(payload);
-      }
-    }
-  }, 150);
+    const now = Math.floor(Date.now() / 1000);
+    for (const [id, e] of onlinePlayers) if (e.exp <= now) { disconnect(id); e.ws.close(1008); }
+  }, 30000).unref();
 
   wss.on('connection', (ws) => {
     const connId = crypto.randomUUID();
-
+    let lastResync = 0;
+    const joinDeadline = setTimeout(() => ws.close(1008), 5000);
+    joinDeadline.unref();
+    ws.on('error', () => disconnect(connId));
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString()) as { event: string; data?: Record<string, unknown> };
-        if (msg.event === 'join' && msg.data) {
-          const role = msg.data.role === 'teacher' ? 'teacher' : 'student';
-          if (role === 'teacher') {
-            onlinePlayers.set(connId, {
-              ws,
-              role: 'teacher',
-              player: {
-                id: connId,
-                fullName: 'Docente',
-                groupCode: 'ADMIN',
-                avatarId: 'scientist',
-                posX: 0,
-                posY: 0,
-                completedCount: 4,
-              },
-            });
-          } else {
-            const studentId = sanitizeString(msg.data.id, 64);
-            if (!studentId) return;
-            onlinePlayers.set(connId, {
-              ws,
-              role: 'student',
-              player: {
-                id: studentId,
-                fullName: sanitizeString(msg.data.fullName, 80) || 'Estudiante',
-                groupCode: sanitizeString(msg.data.groupCode, 20) || 'S/G',
-                avatarId: (VALID_AVATARS.has(String(msg.data.avatarId))
-                  ? String(msg.data.avatarId)
-                  : 'explorer') as AvatarId,
-                posX: Number(msg.data.posX ?? 7.5),
-                posY: Number(msg.data.posY ?? 9.5),
-                completedCount: Number(msg.data.completedCount ?? 0),
-              },
-            });
+        if (msg.event === 'join') {
+          if (onlinePlayers.has(connId)) return;
+          const token = typeof msg.data?.token === 'string' ? verifyToken(msg.data.token) : null;
+          if (!token || !['teacher','student'].includes(token.role)) { ws.close(1008); return; }
+          clearTimeout(joinDeadline);
+          if (token.role === 'teacher') {
+            onlinePlayers.set(connId, { ws, role: 'teacher', exp: token.exp, seq: 0, visible: new Map(),
+              player: {id: connId, fullName: 'Docente', groupCode: '', avatarId: 'scientist', posX: 0, posY: 0, completedCount: 0} });
+            snapshot(onlinePlayers.get(connId)!);
+            return;
           }
-        } else if (msg.event === 'move' && msg.data) {
-          const entry = onlinePlayers.get(connId);
-          if (entry && entry.role === 'student') {
-            const x = Number(msg.data.posX);
-            const y = Number(msg.data.posY);
-            if (Number.isFinite(x) && Number.isFinite(y)) {
-              entry.player.posX = Math.max(0.5, Math.min(15.5, x));
-              entry.player.posY = Math.max(0.5, Math.min(15.5, y));
-            }
-          }
-        } else if (msg.event === 'progress' && msg.data) {
-          const entry = onlinePlayers.get(connId);
-          if (entry && entry.role === 'student') {
-            entry.player.completedCount = Number(msg.data.completedCount ?? entry.player.completedCount);
-          }
+          const row = db.prepare('SELECT * FROM students WHERE id = ?').get(token.sub) as Record<string, unknown> | undefined;
+          if (!row) { ws.close(1008); return; }
+          const student = mapStudentRow(row);
+          const old = studentConnections.get(student.id);
+          if (old) { const last = onlinePlayers.get(old); disconnect(old); last?.ws.close(4001); }
+          const count = db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE student_id = ? AND is_validated = 1').get(student.id) as { n: number };
+          const player: PeerPlayer = {
+            id: student.id, fullName: student.fullName.split(/\s+/)[0] || 'Jugador', groupCode: student.groupCode,
+            avatarId: student.avatarId, posX: student.posX, posY: student.posY, completedCount: Number(count.n)
+          };
+          onlinePlayers.set(connId, {ws, player, role: 'student', exp: token.exp, seq: 0, visible: new Map()});
+          studentConnections.set(student.id, connId);
+          rosterDirty = true;
+          snapshot(onlinePlayers.get(connId)!);
+          return;
         }
-      } catch {
-        // Ignore malformed websocket frames
-      }
+        const entry = onlinePlayers.get(connId);
+        if (!entry) return;
+        if (msg.event === 'players:resync' && Date.now() - lastResync > 2000) {
+          lastResync = Date.now(); snapshot(entry); return;
+        }
+        if (entry.role !== 'student' || !msg.data || entry.exp <= Math.floor(Date.now() / 1000)) return;
+        if (msg.event === 'move') {
+          const x = Number(msg.data.posX), y = Number(msg.data.posY);
+          if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+          const quantize = (n: number) => Math.round(Math.max(.5, Math.min(15.5, n)) * 100) / 100;
+          const qx = quantize(x), qy = quantize(y);
+          if (entry.player.posX === qx && entry.player.posY === qy) return;
+          entry.player.posX = qx; entry.player.posY = qy;
+        } else if (msg.event === 'progress') {
+          const count = db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE student_id = ? AND is_validated = 1').get(entry.player.id) as { n: number };
+          entry.player.completedCount = Number(count.n);
+        } else return;
+        rosterDirty = true;
+      } catch { /* ignore malformed frames */ }
     });
-
-    ws.on('close', () => {
-      onlinePlayers.delete(connId);
-    });
+    ws.on('close', () => { clearTimeout(joinDeadline); disconnect(connId); });
   });
 
   // Public activity settings & live headcount
@@ -308,12 +361,23 @@ async function startServer() {
     });
   });
 
-  // Serve safe uploaded evidence files
+  // Serve only linked evidence, to its authenticated owner or a teacher.
   app.get('/api/uploads/:filename', (req, res) => {
+    res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+    const header = req.headers.authorization || '';
+    const auth = header.startsWith('Bearer ') ? verifyToken(header.slice(7).trim()) : null;
+    if (!auth || !['student','teacher'].includes(auth.role)) {
+      res.status(401).json({ error: 'Inicia sesión para ver la evidencia.' }); return;
+    }
     const filename = req.params.filename;
     if (!/^[a-zA-Z0-9_-]+\.(png|jpe?g|webp|xlsx|xls)$/.test(filename)) {
       res.status(400).json({ error: 'Nombre de archivo inválido.' });
       return;
+    }
+    const ref = `/api/uploads/${filename}`;
+    const row = db.prepare('SELECT student_id FROM submissions WHERE geogebra_image_ref = ? OR excel_file_ref = ?').get(ref,ref) as { student_id: string } | undefined;
+    if (!row || (auth.role !== 'teacher' && row.student_id !== auth.sub)) {
+      res.status(404).json({ error: 'Archivo no encontrado.' }); return;
     }
     const resolved = path.resolve(UPLOADS_DIR, filename);
     if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
@@ -324,7 +388,8 @@ async function startServer() {
   });
 
   // Student Registration / Login
-  app.post('/api/auth/student', (req, res) => {
+  app.post('/api/auth/student', async (req, res) => {
+    try {
     const settings = getActivitySettings();
     if (settings.isLocked) {
       res.status(403).json({
@@ -343,6 +408,10 @@ async function startServer() {
     const avatarId = (VALID_AVATARS.has(avatarRaw) ? avatarRaw : 'explorer') as AvatarId;
     const contribution = sanitizeString(req.body.contribution, 400);
 
+    const passcode = typeof req.body.passcode === 'string' ? req.body.passcode : '';
+    if (passcode.length < 10 || passcode.length > 72) {
+      res.status(400).json({ error: 'Usa una clave personal de 10 a 72 caracteres.' }); return;
+    }
     if (!fullName || !institutionalCode || !email || !groupCode) {
       res.status(400).json({ error: 'Todos los campos son obligatorios: nombre, código institucional, correo y código de grupo.' });
       return;
@@ -354,7 +423,7 @@ async function startServer() {
     }
 
     const nowIso = new Date().toISOString();
-    db.prepare('INSERT OR IGNORE INTO groups (group_code, created_at) VALUES (?, ?)').run(groupCode, nowIso);
+    const initGroup = () => db.prepare('INSERT OR IGNORE INTO groups (group_code, created_at) VALUES (?, ?)').run(groupCode, nowIso);
 
     const existing = db
       .prepare('SELECT * FROM students WHERE institutional_code = ?')
@@ -362,14 +431,13 @@ async function startServer() {
 
     let studentId: string;
     if (existing) {
-      // Verify email matches existing student record to prevent code hijacking
-      if (String(existing.email).toLowerCase() !== email) {
-        res.status(409).json({
-          error: 'Ese código institucional ya está registrado con otro correo. Verifica tus datos para retomar tu partida.',
-        });
-        return;
-      }
       studentId = String(existing.id);
+      const credentials = db.prepare('SELECT passcode_hash FROM student_credentials WHERE student_id = ?').get(studentId) as { passcode_hash: string } | undefined;
+      if (!credentials || String(existing.email).toLowerCase() !== email ||
+          !(await verifyStudentPasscode(passcode, credentials.passcode_hash))) {
+        res.status(401).json({ error: 'Datos o clave incorrectos. Si es una inscripción antigua, consulta al docente.' }); return;
+      }
+      initGroup();
       db.prepare(
         `UPDATE students
          SET full_name = ?, group_code = ?, avatar_id = ?, contribution = ?, last_active_at = ?
@@ -377,10 +445,18 @@ async function startServer() {
       ).run(fullName, groupCode, avatarId, contribution || String(existing.contribution || ''), nowIso, studentId);
     } else {
       studentId = crypto.randomUUID();
-      db.prepare(
-        `INSERT INTO students (id, full_name, institutional_code, email, group_code, avatar_id, contribution, pos_x, pos_y, created_at, last_active_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 7.5, 9.5, ?, ?)`
-      ).run(studentId, fullName, institutionalCode, email, groupCode, avatarId, contribution, nowIso, nowIso);
+      const hash = await hashStudentPasscode(passcode);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        initGroup();
+        const insert = db.prepare(
+          `INSERT OR IGNORE INTO students (id, full_name, institutional_code, email, group_code, avatar_id, contribution, pos_x, pos_y, created_at, last_active_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 7.5, 9.5, ?, ?)`
+        ).run(studentId, fullName, institutionalCode, email, groupCode, avatarId, contribution, nowIso, nowIso);
+        if (!insert.changes) { db.exec('ROLLBACK'); res.status(409).json({ error: 'El código ya está registrado. Vuelve a iniciar sesión.' }); return; }
+        db.prepare('INSERT INTO student_credentials (student_id, passcode_hash) VALUES (?, ?)').run(studentId, hash);
+        db.exec('COMMIT');
+      } catch (err) { db.exec('ROLLBACK'); throw err; }
     }
 
     const studentRow = db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as Record<string, unknown>;
@@ -399,6 +475,7 @@ async function startServer() {
       teamMembers: getTeamMembers(groupCode),
       settings,
     });
+    } catch { res.status(500).json({ error: 'No fue posible iniciar sesión.' }); }
   });
 
   // Refresh student state & team members
@@ -751,14 +828,9 @@ async function startServer() {
       console.warn('Partial cleanup of uploads dir:', err);
     }
 
-    // Remove active student connections from live roster and notify clients
-    for (const [connId, entry] of onlinePlayers.entries()) {
-      if (entry.role === 'student') {
-        onlinePlayers.delete(connId);
-      }
-    }
     broadcastAll('database:reset', { resetAt: nowIso });
-    broadcastAll('players:sync', []);
+    for (const [id, e] of onlinePlayers) if (e.role === 'student') { disconnect(id); e.ws.close(1000); }
+    flush();
 
     const updatedSettings = getActivitySettings();
     if (resetTimer) {
@@ -828,23 +900,14 @@ async function startServer() {
       }
     }
 
-    // Disconnect/remove student from live onlinePlayers roster and sync peers
-    for (const [connId, entry] of onlinePlayers.entries()) {
-      if (entry.role === 'student' && entry.player.id === studentId) {
-        if (entry.ws.readyState === WebSocket.OPEN) {
-          entry.ws.send(JSON.stringify({ event: 'student:removed', data: { studentId } }));
-        }
-        onlinePlayers.delete(connId);
-      }
+    const connection = studentConnections.get(studentId);
+    if (connection) {
+      const active = onlinePlayers.get(connection);
+      if (active) send(active.ws, jsonEvent('student:removed', { studentId }));
+      disconnect(connection);
+      active?.ws.close(1000);
     }
-
-    const activePeers: PeerPlayer[] = [];
-    for (const entry of onlinePlayers.values()) {
-      if (entry.role === 'student') {
-        activePeers.push(entry.player);
-      }
-    }
-    broadcastAll('players:sync', activePeers);
+    flush();
 
     res.json({
       ok: true,

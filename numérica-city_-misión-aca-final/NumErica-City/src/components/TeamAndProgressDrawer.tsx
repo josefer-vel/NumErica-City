@@ -61,7 +61,7 @@ export const TeamAndProgressDrawer: React.FC<Props> = ({
   const handleExportPdf = async () => {
     setExportingPdf(true);
     try {
-      await generateStudentPdfReport(student, teamMembers, submissions);
+      await generateStudentPdfReport(student, teamMembers, submissions, token);
     } finally {
       setExportingPdf(false);
     }

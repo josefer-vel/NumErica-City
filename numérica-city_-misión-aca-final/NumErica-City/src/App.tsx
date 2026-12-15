@@ -63,6 +63,7 @@ export default function App() {
 
   // Student form fields
   const [fullName, setFullName] = useState('');
+  const [studentPasscode, setStudentPasscode] = useState('');
   const [institutionalCode, setInstitutionalCode] = useState('');
   const [email, setEmail] = useState('');
   const [groupCode, setGroupCode] = useState('');
@@ -140,12 +141,19 @@ export default function App() {
 
   // WebSocket real-time connection for 200+ concurrent players & live teacher lock broadcasts
   useEffect(() => {
+    if (screen === 'TITLE') return;
     let closedByEffect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      const roster = new Map<string, PeerPlayer>();
+      let lastSequence = -1;
+      const publish = (count: number) => {
+        setOnlineCount(count);
+        if (screen === 'PLAYING') setPeers([...roster.values()].filter(p => p.id !== student?.id));
+      };
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -153,30 +161,40 @@ export default function App() {
           ws.send(
             JSON.stringify({
               event: 'join',
-              data: {
-                role: 'student',
-                id: student.id,
-                fullName: student.fullName,
-                groupCode: student.groupCode,
-                avatarId: student.avatarId,
-                posX: student.posX,
-                posY: student.posY,
-                completedCount: submissions.filter((s) => s.isValidated).length,
-              },
+              data: { token: studentToken },
             })
           );
         } else if (screen === 'TEACHER_DASHBOARD' && teacherToken) {
-          ws.send(JSON.stringify({ event: 'join', data: { role: 'teacher' } }));
+          ws.send(JSON.stringify({ event: 'join', data: { token: teacherToken } }));
         }
       };
 
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data) as { event: string; data: unknown };
-          if (msg.event === 'players:sync' && Array.isArray(msg.data)) {
-            const list = msg.data as PeerPlayer[];
-            setOnlineCount(list.length);
-            setPeers(student ? list.filter((p) => p.id !== student.id) : list);
+          if (msg.event === 'players:sync' && msg.data) {
+            const { players, seq, count } = msg.data as {players: PeerPlayer[]; seq: number; count: number};
+            if (!Array.isArray(players)) return;
+            roster.clear();
+            for (const p of players) roster.set(p.id, p);
+            lastSequence = seq;
+            publish(count);
+          } else if (msg.event === 'players:count' && msg.data) {
+            setOnlineCount((msg.data as {count: number}).count);
+          } else if (msg.event === 'players:delta' && msg.data) {
+            const d = msg.data as {seq: number; count: number; joined: PeerPlayer[]; left: string[]; moved: [string,number,number,number][]};
+            if (d.seq <= lastSequence) return;
+            if (lastSequence < 0 || d.seq !== lastSequence + 1) {
+              ws.send(JSON.stringify({event:'players:resync'})); return;
+            }
+            for (const id of d.left) roster.delete(id);
+            for (const p of d.joined) roster.set(p.id, p);
+            for (const [id, posX, posY, completedCount] of d.moved) {
+              const old = roster.get(id);
+              if (old) roster.set(id, {...old, posX, posY, completedCount});
+            }
+            lastSequence = d.seq;
+            publish(d.count);
           } else if (msg.event === 'activity:updated' && msg.data) {
             setSettings(msg.data as ActivitySettings);
           } else if (msg.event === 'database:reset') {
@@ -212,8 +230,8 @@ export default function App() {
         }
       };
 
-      ws.onclose = () => {
-        if (!closedByEffect) {
+      ws.onclose = (event) => {
+        if (!closedByEffect && event.code !== 4001 && event.code !== 1008) {
           reconnectTimer = setTimeout(connect, 2000);
         }
       };
@@ -226,7 +244,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [screen, student?.id, teacherToken]);
+  }, [screen, student?.id, studentToken, teacherToken]);
 
   const handleOpenTeacherModal = async () => {
     setTeacherAuthError('');
@@ -255,6 +273,7 @@ export default function App() {
         body: JSON.stringify({
           fullName,
           institutionalCode,
+          passcode: studentPasscode,
           email,
           groupCode,
           avatarId,
@@ -268,6 +287,7 @@ export default function App() {
         return;
       }
       setStudentToken(data.token);
+      setStudentPasscode('');
       setStudent(data.student);
       setSubmissions(data.submissions || []);
       setTeamMembers(data.teamMembers || []);
@@ -658,6 +678,14 @@ export default function App() {
                   />
                 </label>
 
+                <label className="block space-y-1">
+                  <span className="text-xs text-slate-300">Tu clave personal del juego</span>
+                  <input required type="password" minLength={10} maxLength={72} value={studentPasscode}
+                    onChange={(e) => setStudentPasscode(e.target.value)} autoComplete="off"
+                    placeholder="10 caracteres o más; no uses la clave institucional"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
+                  <span className="text-[10px] text-slate-400">Crea una clave la primera vez y usa la misma al regresar.</span>
+                </label>
                 <label className="block space-y-1">
                   <span className="text-xs text-slate-300">Correo Institucional</span>
                   <input

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { downloadTeacherGradesExcel } from '../lib/excelTemplates';
+import { getEvidenceBlob } from '../lib/evidenceAccess';
 import { CHECKPOINTS } from '../lib/mathValidation';
 import type { ActivitySettings, TeacherStudentRow } from '../types';
 import { CountdownClock } from './CountdownClock';
@@ -46,6 +47,23 @@ export const TeacherDashboard: React.FC<Props> = ({
   const [progressFilter, setProgressFilter] = useState('ALL');
   const [selectedRow, setSelectedRow] = useState<TeacherStudentRow | null>(null);
   const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
+  const [evidenceError, setEvidenceError] = useState('');
+  useEffect(() => () => { if (zoomImageUrl) URL.revokeObjectURL(zoomImageUrl); }, [zoomImageUrl]);
+  async function openEvidence(ref: string, filename?: string) {
+    setEvidenceError('');
+    try {
+      const blob = await getEvidenceBlob(ref, token);
+      const url = URL.createObjectURL(blob);
+      if (!filename) { setZoomImageUrl(url); return; }
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+    } catch (err) { setEvidenceError(err instanceof Error ? err.message : 'No se pudo abrir el archivo.'); }
+  }
 
   // Database reset modal state
   const [showResetModal, setShowResetModal] = useState(false);
@@ -549,7 +567,7 @@ export const TeacherDashboard: React.FC<Props> = ({
                         <div className="flex flex-wrap items-center gap-4 pt-1">
                           {sub.geogebraImageRef && (
                             <button
-                              onClick={() => setZoomImageUrl(sub.geogebraImageRef)}
+                              onClick={() => void openEvidence(sub.geogebraImageRef)}
                               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300"
                             >
                               <Eye className="w-3.5 h-3.5" />
@@ -557,16 +575,17 @@ export const TeacherDashboard: React.FC<Props> = ({
                             </button>
                           )}
                           {sub.excelFileRef && (
-                            <a
-                              href={sub.excelFileRef}
-                              download={sub.excelFilename}
+                            <button
+                              type="button"
+                              onClick={() => void openEvidence(sub.excelFileRef, sub.excelFilename || 'evidencia.xlsx')}
                               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300"
                             >
                               <Download className="w-3.5 h-3.5" />
                               <span>Descargar Excel ({sub.excelFilename})</span>
-                            </a>
+                            </button>
                           )}
                           {sub.excelSummary && <span className="text-slate-400">{sub.excelSummary}</span>}
+                          {evidenceError && <p role="alert" className="text-rose-300">{evidenceError}</p>}
                         </div>
                       </>
                     )}

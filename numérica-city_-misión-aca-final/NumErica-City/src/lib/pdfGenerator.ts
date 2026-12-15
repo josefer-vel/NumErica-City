@@ -2,12 +2,11 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { CheckpointSubmission, StudentProfile, TeamMember } from '../types';
 import { CHECKPOINTS } from './mathValidation';
+import { getEvidenceBlob } from './evidenceAccess';
 
-async function loadImageAsDataUrl(url: string): Promise<{ dataUrl: string; format: 'PNG' | 'JPEG'; width: number; height: number } | null> {
+async function loadImageAsDataUrl(url: string, token: string): Promise<{ dataUrl: string; format: 'PNG' | 'JPEG'; width: number; height: number } | null> {
   try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const blob = await res.blob();
+    const blob = await getEvidenceBlob(url, token);
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));
@@ -32,7 +31,8 @@ async function loadImageAsDataUrl(url: string): Promise<{ dataUrl: string; forma
 export async function generateStudentPdfReport(
   student: StudentProfile,
   teamMembers: TeamMember[],
-  submissions: CheckpointSubmission[]
+  submissions: CheckpointSubmission[],
+  token: string
 ) {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -188,7 +188,7 @@ export async function generateStudentPdfReport(
     cursorY += 4;
 
     if (sub?.geogebraImageRef) {
-      const imgData = await loadImageAsDataUrl(sub.geogebraImageRef);
+      const imgData = await loadImageAsDataUrl(sub.geogebraImageRef, token);
       if (imgData) {
         const maxW = pageWidth - 36;
         const maxH = Math.max(45, pageHeight - cursorY - 16);

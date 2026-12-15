@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { getEvidenceBlob } from '../lib/evidenceAccess';
 import {
   AlertCircle,
   CheckCircle2,
@@ -68,7 +69,22 @@ export const CheckpointModal: React.FC<Props> = ({
 
   const [answers, setAnswers] = useState<Record<string, string>>(() => existing?.answers || {});
   const [procedureText, setProcedureText] = useState(() => existing?.procedureText || '');
-  const [geogebraPreview, setGeogebraPreview] = useState(() => existing?.geogebraImageRef || '');
+  const [newPreview, setGeogebraPreview] = useState('');
+  const [savedPreview, setSavedPreview] = useState('');
+  const geogebraPreview = newPreview || savedPreview;
+  useEffect(() => {
+    setSavedPreview('');
+    const ref = existing?.geogebraImageRef;
+    if (!ref) return;
+    const abort = new AbortController();
+    let objectUrl = '';
+    void getEvidenceBlob(ref, token, abort.signal).then(blob => {
+      if (abort.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setSavedPreview(objectUrl);
+    }).catch(() => {});
+    return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [existing?.geogebraImageRef, token]);
   const [geogebraBase64, setGeogebraBase64] = useState('');
   const [geogebraFilename, setGeogebraFilename] = useState(() => existing?.geogebraFilename || '');
   const [excelBase64, setExcelBase64] = useState('');
