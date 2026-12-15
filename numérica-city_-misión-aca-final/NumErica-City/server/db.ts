@@ -1,27 +1,74 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import pg, { type PoolClient } from 'pg';
+import 'dotenv/config';
 
-const configuredData = process.env.NUMERICA_DATA_DIR?.trim();
-if (configuredData && !path.isAbsolute(configuredData)) throw new Error('NUMERICA_DATA_DIR debe ser una ruta absoluta.');
-export const DATA_DIR = configuredData || path.resolve(process.cwd(), 'data');
-export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+const host = process.env.NUMERICA_DB_HOST;
+const user = process.env.NUMERICA_DB_USER;
+const password = process.env.NUMERICA_DB_PASSWORD;
+if (!host || !user || !password) throw Error('Falta la configuración privada de PostgreSQL.');
+const pool = new pg.Pool({
+  host, user, password, port: 5432, database: 'postgres',
+  ssl: { rejectUnauthorized: true },
+  max: 3, connectionTimeoutMillis: 10000, idleTimeoutMillis: 15000,
+  statement_timeout: 12000, application_name: 'numerica_pilot',
+});
+pool.on('error', () => console.error('Se interrumpió una conexión inactiva de almacenamiento.'));
+const txContext = new AsyncLocalStorage<PoolClient>();
+const prepared = new WeakSet<PoolClient>();
 
-fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
+async function checkout() {
+  const client = await pool.connect();
+  try {
+    if (!prepared.has(client)) {
+      await client.query('SET search_path TO numerica_pilot, pg_catalog');
+      prepared.add(client);
+    }
+    return client;
+  } catch (error) { client.release(true); throw error; }
+}
+async function query(sql: string, args: unknown[] = []) {
+  const transaction = txContext.getStore();
+  if (transaction) return transaction.query(sql, args);
+  const client = await checkout();
+  try { return await client.query(sql, args); }
+  finally { client.release(); }
+}
 
-const dbPath = path.resolve(DATA_DIR, 'numerica_city.db');
-export const db = new DatabaseSync(dbPath);
+export const db = {
+  prepare(text: string) {
+    let n = 0;
+    let sql = text.replace(/\?/g, () => '$' + (++n));
+    if (/^INSERT OR IGNORE INTO/i.test(sql.trim())) {
+      sql = sql.replace(/INSERT OR IGNORE INTO/i, 'INSERT INTO') + ' ON CONFLICT DO NOTHING';
+    }
+    return {
+      get: async (...args: unknown[]) => (await query(sql, args)).rows[0],
+      all: async (...args: unknown[]) => (await query(sql, args)).rows,
+      run: async (...args: unknown[]) => ({ changes: (await query(sql, args)).rowCount ?? 0 }),
+    };
+  },
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (txContext.getStore()) throw Error('Transacción de almacenamiento anidada.');
+    const client = await checkout();
+    let destroy = false;
+    try {
+      await client.query('BEGIN');
+      const result = await txContext.run(client, fn);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch { destroy = true; }
+      throw error;
+    } finally { client.release(destroy); }
+  },
+};
 
-// High-concurrency SQLite optimization for 200+ simultaneous users
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = FULL;
-  PRAGMA busy_timeout = 5000;
-  PRAGMA foreign_keys = ON;
-`);
+export class EvidenceQuota extends Error {}
 
-db.exec(`
+export async function initializeStorage() {
+  await pool.query('CREATE SCHEMA IF NOT EXISTS numerica_pilot');
+  await query(`
+
   CREATE TABLE IF NOT EXISTS settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     is_active INTEGER NOT NULL DEFAULT 1,
@@ -87,19 +134,52 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_submissions_student ON submissions(student_id);
   CREATE INDEX IF NOT EXISTS idx_submissions_image ON submissions(geogebra_image_ref);
   CREATE INDEX IF NOT EXISTS idx_submissions_excel ON submissions(excel_file_ref);
-`);
 
-// Initialize default 3-week (21 days) window if settings row doesn't exist
-const existingSettings = db.prepare('SELECT id FROM settings WHERE id = 1').get();
-if (!existingSettings) {
-  const nowIso = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO settings (id, is_active, start_date, duration_days, teacher_email, updated_at) VALUES (1, 1, ?, 21, ?, ?)'
-  ).run(nowIso, 'docente@example.invalid', nowIso);
+  CREATE TABLE IF NOT EXISTS evidence (
+    filename TEXT PRIMARY KEY,
+    student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    content BYTEA NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_evidence_owner ON evidence(student_id);
+  CREATE TABLE IF NOT EXISTS evidence_quota (
+    id INTEGER PRIMARY KEY CHECK (id = 1)
+  );
+  INSERT INTO evidence_quota (id) VALUES (1) ON CONFLICT DO NOTHING;
+  ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE admin_credentials ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE groups ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE students ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE student_credentials ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE submissions ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE evidence ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE evidence_quota ENABLE ROW LEVEL SECURITY;
+
+  `);
+  const now = new Date().toISOString();
+  await db.prepare(`INSERT INTO settings
+    (id, is_active, start_date, duration_days, teacher_email, updated_at)
+    VALUES (1, 1, ?, 21, ?, ?) ON CONFLICT DO NOTHING`).run(now, 'docente@example.invalid', now);
 }
 
-export function getActivitySettings() {
-  const row = db
+export async function storeEvidence(studentId: string, entries: {filename: string; buffer: Buffer}[], oldRefs: string[]) {
+  if (entries.length === 0) return;
+  if (!txContext.getStore()) throw Error('La escritura de archivos requiere una transacción.');
+  await query('SELECT id FROM evidence_quota WHERE id = 1 FOR UPDATE');
+  for (const ref of oldRefs) {
+    const name = ref.replace(/^\/api\/uploads\//, '');
+    if (name) await query('DELETE FROM evidence WHERE filename = $1 AND student_id = $2', [name, studentId]);
+  }
+  const bytes = Number((await query('SELECT COALESCE(SUM(octet_length(content)), 0) AS n FROM evidence')).rows[0].n);
+  if (bytes + entries.reduce((sum, e) => sum + e.buffer.length, 0) > 250 * 1024 * 1024) {
+    throw new EvidenceQuota('Se alcanzó el límite de archivos de la prueba.');
+  }
+  for (const file of entries) {
+    await query('INSERT INTO evidence (filename, student_id, content) VALUES ($1, $2, $3)', [file.filename, studentId, file.buffer]);
+  }
+}
+
+export async function getActivitySettings() {
+  const row = await db
     .prepare('SELECT is_active, start_date, duration_days, teacher_email, updated_at FROM settings WHERE id = 1')
     .get() as {
     is_active: number;

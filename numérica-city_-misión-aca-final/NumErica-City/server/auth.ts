@@ -74,20 +74,20 @@ export async function verifyStudentPasscode(passcode: string, stored: string): P
   return crypto.timingSafeEqual(await deriveStudentSecret(passcode, salt), Buffer.from(hex, 'hex'));
 }
 
-export function getTeacherAuthStatus(): { envConfigured: boolean; needsSetup: boolean } {
+export async function getTeacherAuthStatus() {
   const envConfigured = Boolean(process.env.TEACHER_PASSCODE && process.env.TEACHER_PASSCODE.length >= 12);
-  const row = db.prepare('SELECT id FROM admin_credentials WHERE id = 1').get();
+  const row = envConfigured ? undefined : await db.prepare('SELECT id FROM admin_credentials WHERE id = 1').get();
   return { envConfigured, needsSetup: !envConfigured && !row };
 }
 
-export function verifyTeacherPasscode(candidate: string): boolean {
+export async function verifyTeacherPasscode(candidate: string) {
   const configured = process.env.TEACHER_PASSCODE;
   if (configured && configured.length >= 12) {
     const a = crypto.createHash('sha256').update(candidate).digest();
     const b = crypto.createHash('sha256').update(configured).digest();
     return crypto.timingSafeEqual(a, b);
   }
-  const row = db.prepare('SELECT passcode_hash FROM admin_credentials WHERE id = 1').get() as
+  const row = await db.prepare('SELECT passcode_hash FROM admin_credentials WHERE id = 1').get() as
     | { passcode_hash: string }
     | undefined;
   if (row) {

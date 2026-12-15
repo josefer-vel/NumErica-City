@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import 'dotenv/config';
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -17,14 +16,14 @@ import {
   verifyTeacherPasscode,
   type AuthedRequest,
 } from './server/auth.ts';
-import { db, getActivitySettings, UPLOADS_DIR } from './server/db.ts';
+import { db, getActivitySettings, initializeStorage, storeEvidence, EvidenceQuota } from './server/db.ts';
 import { validateCheckpoint } from './src/lib/mathValidation.ts';
 import type { AvatarId, CheckpointSubmission, PeerPlayer, StudentProfile, TeacherStudentRow } from './src/types.ts';
 
 if (process.env.NODE_ENV === 'production' &&
-    (!process.env.NUMERICA_DATA_DIR || (process.env.SESSION_SECRET?.trim().length ?? 0) < 32 ||
+    ((process.env.SESSION_SECRET?.trim().length ?? 0) < 32 ||
      (process.env.TEACHER_PASSCODE?.length ?? 0) < 12)) {
-  throw new Error('Configura un directorio de datos persistente y credenciales privadas antes de arrancar en producción.');
+  throw new Error('Configura credenciales privadas antes de arrancar en producción.');
 }
 const PORT = Number(process.env.PORT || 3000);
 const VALID_AVATARS = new Set<string>(['explorer', 'scientist', 'engineer', 'analyst']);
@@ -76,8 +75,8 @@ function mapStudentRow(row: Record<string, unknown>): StudentProfile {
   };
 }
 
-function getTeamMembers(groupCode: string) {
-  const members = db
+async function getTeamMembers(groupCode: string) {
+  const members = await db
     .prepare(
       `SELECT s.id, s.full_name, s.institutional_code, s.email, s.contribution, s.avatar_id,
               (SELECT COUNT(*) FROM submissions sub WHERE sub.student_id = s.id AND sub.is_validated = 1) AS completed_count
@@ -159,12 +158,12 @@ function computeStudentRubric(
   };
 }
 
-function saveBase64Upload(
+function prepareUpload(
   base64Data: string,
   allowedExts: string[],
   maxBytes: number,
   originalName: string
-): { filename: string; refUrl: string } | null {
+): { filename: string; refUrl: string; buffer: Buffer } | null {
   const match = base64Data.match(/^data:([^;]+);base64,([A-Za-z0-9+/=]+)$/);
   const rawBase64 = match ? match[2] : base64Data;
   const buffer = Buffer.from(rawBase64, 'base64');
@@ -184,14 +183,14 @@ function saveBase64Upload(
   if (ext === 'xlsx' && buffer.subarray(0, 2).toString('ascii') !== 'PK') return null;
 
   const safeFilename = `${crypto.randomUUID()}.${ext}`;
-  const targetPath = path.resolve(UPLOADS_DIR, safeFilename);
-  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) return null;
-
-  fs.writeFileSync(targetPath, buffer, { mode: 0o600 });
-  return { filename: safeFilename, refUrl: `/api/uploads/${safeFilename}` };
+  return { filename: safeFilename, refUrl: `/api/uploads/${safeFilename}`, buffer };
 }
 
+function api(fn: (req: AuthedRequest, res: Response) => Promise<unknown>) {
+  return (req: Request, res: Response, next: NextFunction) => { void fn(req, res).catch(next); };
+}
 async function startServer() {
+  await initializeStorage();
   const app = express();
   app.use(express.json({ limit: '8mb' }));
 
@@ -296,26 +295,30 @@ async function startServer() {
     const joinDeadline = setTimeout(() => ws.close(1008), 5000);
     joinDeadline.unref();
     ws.on('error', () => disconnect(connId));
-    ws.on('message', (raw) => {
+    let joining = false;
+    ws.on('message', async (raw) => {
       try {
         const msg = JSON.parse(raw.toString()) as { event: string; data?: Record<string, unknown> };
         if (msg.event === 'join') {
-          if (onlinePlayers.has(connId)) return;
+          if (joining || onlinePlayers.has(connId)) return;
+          joining = true;
           const token = typeof msg.data?.token === 'string' ? verifyToken(msg.data.token) : null;
           if (!token || !['teacher','student'].includes(token.role)) { ws.close(1008); return; }
-          clearTimeout(joinDeadline);
           if (token.role === 'teacher') {
+            clearTimeout(joinDeadline);
             onlinePlayers.set(connId, { ws, role: 'teacher', exp: token.exp, seq: 0, visible: new Map(),
               player: {id: connId, fullName: 'Docente', groupCode: '', avatarId: 'scientist', posX: 0, posY: 0, completedCount: 0} });
             snapshot(onlinePlayers.get(connId)!);
             return;
           }
-          const row = db.prepare('SELECT * FROM students WHERE id = ?').get(token.sub) as Record<string, unknown> | undefined;
-          if (!row) { ws.close(1008); return; }
+          const row = await db.prepare('SELECT * FROM students WHERE id = ?').get(token.sub) as Record<string, unknown> | undefined;
+          if (!row || ws.readyState !== WebSocket.OPEN) { ws.close(1008); return; }
           const student = mapStudentRow(row);
+          const count = await db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE student_id = ? AND is_validated = 1').get(student.id) as { n: number };
+          if (ws.readyState !== WebSocket.OPEN) return;
+          clearTimeout(joinDeadline);
           const old = studentConnections.get(student.id);
           if (old) { const last = onlinePlayers.get(old); disconnect(old); last?.ws.close(4001); }
-          const count = db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE student_id = ? AND is_validated = 1').get(student.id) as { n: number };
           const player: PeerPlayer = {
             id: student.id, fullName: student.fullName.split(/\s+/)[0] || 'Jugador', groupCode: student.groupCode,
             avatarId: student.avatarId, posX: student.posX, posY: student.posY, completedCount: Number(count.n)
@@ -340,7 +343,7 @@ async function startServer() {
           if (entry.player.posX === qx && entry.player.posY === qy) return;
           entry.player.posX = qx; entry.player.posY = qy;
         } else if (msg.event === 'progress') {
-          const count = db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE student_id = ? AND is_validated = 1').get(entry.player.id) as { n: number };
+          const count = await db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE student_id = ? AND is_validated = 1').get(entry.player.id) as { n: number };
           entry.player.completedCount = Number(count.n);
         } else return;
         rosterDirty = true;
@@ -350,19 +353,19 @@ async function startServer() {
   });
 
   // Public activity settings & live headcount
-  app.get('/api/activity/status', (_req, res) => {
-    const settings = getActivitySettings();
-    const totalRow = db.prepare('SELECT COUNT(*) as total FROM students').get() as { total: number };
+  app.get('/api/activity/status', api(async (_req, res) => {
+    const settings = await getActivitySettings();
+    const totalRow = await db.prepare('SELECT COUNT(*) as total FROM students').get() as { total: number };
     const onlineCount = Array.from(onlinePlayers.values()).filter((p) => p.role === 'student').length;
     res.json({
       settings,
       totalRegistered: Number(totalRow.total || 0),
       onlineCount,
     });
-  });
+  }));
 
   // Serve only linked evidence, to its authenticated owner or a teacher.
-  app.get('/api/uploads/:filename', (req, res) => {
+  app.get('/api/uploads/:filename', api(async (req, res) => {
     res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
     const header = req.headers.authorization || '';
     const auth = header.startsWith('Bearer ') ? verifyToken(header.slice(7).trim()) : null;
@@ -375,22 +378,18 @@ async function startServer() {
       return;
     }
     const ref = `/api/uploads/${filename}`;
-    const row = db.prepare('SELECT student_id FROM submissions WHERE geogebra_image_ref = ? OR excel_file_ref = ?').get(ref,ref) as { student_id: string } | undefined;
-    if (!row || (auth.role !== 'teacher' && row.student_id !== auth.sub)) {
-      res.status(404).json({ error: 'Archivo no encontrado.' }); return;
-    }
-    const resolved = path.resolve(UPLOADS_DIR, filename);
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Archivo no encontrado.' });
-      return;
-    }
-    res.sendFile(resolved);
-  });
+    const item = await db.prepare(`SELECT e.content FROM evidence e
+      WHERE e.filename = ? AND (? = 'teacher' OR e.student_id = ?)
+      AND EXISTS (SELECT 1 FROM submissions s WHERE s.student_id = e.student_id
+        AND (s.geogebra_image_ref = ? OR s.excel_file_ref = ?))`).get(filename, auth.role, auth.sub, ref, ref) as {content: Buffer}|undefined;
+    if (!item) { res.status(404).json({error: 'Archivo no encontrado.'}); return; }
+    res.type(path.extname(filename)).send(item.content);
+  }));
 
   // Student Registration / Login
-  app.post('/api/auth/student', async (req, res) => {
+  app.post('/api/auth/student', api(async (req, res) => {
     try {
-    const settings = getActivitySettings();
+    const settings = await getActivitySettings();
     if (settings.isLocked) {
       res.status(403).json({
         code: 'ACTIVITY_CLOSED',
@@ -425,20 +424,20 @@ async function startServer() {
     const nowIso = new Date().toISOString();
     const initGroup = () => db.prepare('INSERT OR IGNORE INTO groups (group_code, created_at) VALUES (?, ?)').run(groupCode, nowIso);
 
-    const existing = db
+    const existing = await db
       .prepare('SELECT * FROM students WHERE institutional_code = ?')
       .get(institutionalCode) as Record<string, unknown> | undefined;
 
     let studentId: string;
     if (existing) {
       studentId = String(existing.id);
-      const credentials = db.prepare('SELECT passcode_hash FROM student_credentials WHERE student_id = ?').get(studentId) as { passcode_hash: string } | undefined;
+      const credentials = await db.prepare('SELECT passcode_hash FROM student_credentials WHERE student_id = ?').get(studentId) as { passcode_hash: string } | undefined;
       if (!credentials || String(existing.email).toLowerCase() !== email ||
           !(await verifyStudentPasscode(passcode, credentials.passcode_hash))) {
         res.status(401).json({ error: 'Datos o clave incorrectos. Si es una inscripción antigua, consulta al docente.' }); return;
       }
-      initGroup();
-      db.prepare(
+      await initGroup();
+      await db.prepare(
         `UPDATE students
          SET full_name = ?, group_code = ?, avatar_id = ?, contribution = ?, last_active_at = ?
          WHERE id = ?`
@@ -446,21 +445,21 @@ async function startServer() {
     } else {
       studentId = crypto.randomUUID();
       const hash = await hashStudentPasscode(passcode);
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        initGroup();
-        const insert = db.prepare(
+      const inserted = await db.transaction(async () => {
+        await initGroup();
+        const insert = await db.prepare(
           `INSERT OR IGNORE INTO students (id, full_name, institutional_code, email, group_code, avatar_id, contribution, pos_x, pos_y, created_at, last_active_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, 7.5, 9.5, ?, ?)`
         ).run(studentId, fullName, institutionalCode, email, groupCode, avatarId, contribution, nowIso, nowIso);
-        if (!insert.changes) { db.exec('ROLLBACK'); res.status(409).json({ error: 'El código ya está registrado. Vuelve a iniciar sesión.' }); return; }
-        db.prepare('INSERT INTO student_credentials (student_id, passcode_hash) VALUES (?, ?)').run(studentId, hash);
-        db.exec('COMMIT');
-      } catch (err) { db.exec('ROLLBACK'); throw err; }
+        if (!insert.changes) return false;
+        await db.prepare('INSERT INTO student_credentials (student_id, passcode_hash) VALUES (?, ?)').run(studentId, hash);
+        return true;
+      });
+      if (!inserted) { res.status(409).json({ error: 'El código ya está registrado. Vuelve a iniciar sesión.' }); return; }
     }
 
-    const studentRow = db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as Record<string, unknown>;
-    const submissionRows = db
+    const studentRow = await db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as Record<string, unknown>;
+    const submissionRows = await db
       .prepare('SELECT * FROM submissions WHERE student_id = ? ORDER BY checkpoint_id ASC')
       .all(studentId) as Record<string, unknown>[];
 
@@ -472,16 +471,16 @@ async function startServer() {
       token,
       student: mapStudentRow(studentRow),
       submissions: submissionRows.map(mapSubmissionRow),
-      teamMembers: getTeamMembers(groupCode),
+      teamMembers: await getTeamMembers(groupCode),
       settings,
     });
     } catch { res.status(500).json({ error: 'No fue posible iniciar sesión.' }); }
-  });
+  }));
 
   // Refresh student state & team members
-  app.get('/api/student/me', requireAuth('student'), (req: AuthedRequest, res) => {
+  app.get('/api/student/me', requireAuth('student'), api(async (req: AuthedRequest, res) => {
     const studentId = req.auth!.sub;
-    const studentRow = db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as
+    const studentRow = await db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as
       | Record<string, unknown>
       | undefined;
     if (!studentRow) {
@@ -489,27 +488,27 @@ async function startServer() {
       return;
     }
     const student = mapStudentRow(studentRow);
-    const submissionRows = db
+    const submissionRows = await db
       .prepare('SELECT * FROM submissions WHERE student_id = ? ORDER BY checkpoint_id ASC')
       .all(studentId) as Record<string, unknown>[];
 
     res.json({
       student,
       submissions: submissionRows.map(mapSubmissionRow),
-      teamMembers: getTeamMembers(student.groupCode),
-      settings: getActivitySettings(),
+      teamMembers: await getTeamMembers(student.groupCode),
+      settings: await getActivitySettings(),
     });
-  });
+  }));
 
   // Update student profile (avatar, contribution, position)
-  app.patch('/api/student/profile', requireAuth('student'), (req: AuthedRequest, res) => {
-    const settings = getActivitySettings();
+  app.patch('/api/student/profile', requireAuth('student'), api(async (req: AuthedRequest, res) => {
+    const settings = await getActivitySettings();
     if (settings.isLocked) {
       res.status(403).json({ code: 'ACTIVITY_CLOSED', error: 'La actividad está cerrada.' });
       return;
     }
     const studentId = req.auth!.sub;
-    const existing = db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as
+    const existing = await db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as
       | Record<string, unknown>
       | undefined;
     if (!existing) {
@@ -526,18 +525,18 @@ async function startServer() {
     const posX = Number.isFinite(Number(req.body.posX)) ? Number(req.body.posX) : Number(existing.pos_x);
     const posY = Number.isFinite(Number(req.body.posY)) ? Number(req.body.posY) : Number(existing.pos_y);
 
-    db.prepare(
+    await db.prepare(
       'UPDATE students SET avatar_id = ?, contribution = ?, pos_x = ?, pos_y = ?, last_active_at = ? WHERE id = ?'
     ).run(avatarId, contribution, posX, posY, new Date().toISOString(), studentId);
 
-    const updated = db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as Record<string, unknown>;
+    const updated = await db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as Record<string, unknown>;
     const mapped = mapStudentRow(updated);
-    res.json({ student: mapped, teamMembers: getTeamMembers(mapped.groupCode) });
-  });
+    res.json({ student: mapped, teamMembers: await getTeamMembers(mapped.groupCode) });
+  }));
 
   // Submit & validate checkpoint (1..4)
-  app.post('/api/student/checkpoints/:id', requireAuth('student'), (req: AuthedRequest, res) => {
-    const settings = getActivitySettings();
+  app.post('/api/student/checkpoints/:id', requireAuth('student'), api(async (req: AuthedRequest, res) => {
+    const settings = await getActivitySettings();
     if (settings.isLocked) {
       res.status(403).json({
         code: 'ACTIVITY_CLOSED',
@@ -564,7 +563,11 @@ async function startServer() {
 
     const validation = validateCheckpoint(checkpointId as 1 | 2 | 3 | 4, cleanAnswers, procedureText);
 
-    const existingSub = db
+    const allSubs = await db.transaction(async () => {
+    await db.prepare('SELECT id FROM students WHERE id = ? FOR UPDATE').get(studentId);
+    const evidence: { filename: string; buffer: Buffer }[] = [];
+    const oldRefs: string[] = [];
+    const existingSub = await db
       .prepare('SELECT * FROM submissions WHERE student_id = ? AND checkpoint_id = ?')
       .get(studentId, checkpointId) as Record<string, unknown> | undefined;
 
@@ -576,22 +579,22 @@ async function startServer() {
 
     if (typeof req.body.geogebraBase64 === 'string' && req.body.geogebraBase64.length > 0) {
       const origName = sanitizeString(req.body.geogebraFilename, 120) || `geogebra_p${checkpointId}.png`;
-      const saved = saveBase64Upload(req.body.geogebraBase64, ['png', 'jpg', 'jpeg', 'webp'], 3 * 1024 * 1024, origName);
+      const saved = prepareUpload(req.body.geogebraBase64, ['png', 'jpg', 'jpeg', 'webp'], 3 * 1024 * 1024, origName);
       if (!saved) {
-        res.status(400).json({ error: 'Imagen de GeoGebra inválida o superior a 3 MB (usa PNG, JPG o WEBP).' });
-        return;
+        return null;
       }
+      oldRefs.push(geogebraImageRef); evidence.push(saved);
       geogebraImageRef = saved.refUrl;
       geogebraFilename = origName;
     }
 
     if (typeof req.body.excelBase64 === 'string' && req.body.excelBase64.length > 0) {
       const origName = sanitizeString(req.body.excelFilename, 120) || `evidencia_p${checkpointId}.xlsx`;
-      const saved = saveBase64Upload(req.body.excelBase64, ['xlsx', 'xls'], 5 * 1024 * 1024, origName);
+      const saved = prepareUpload(req.body.excelBase64, ['xlsx', 'xls'], 5 * 1024 * 1024, origName);
       if (!saved) {
-        res.status(400).json({ error: 'Archivo Excel inválido o superior a 5 MB (usa formato .xlsx).' });
-        return;
+        return null;
       }
+      oldRefs.push(excelFileRef); evidence.push(saved);
       excelFileRef = saved.refUrl;
       excelFilename = origName;
       excelSummary = sanitizeString(req.body.excelSummary, 300) || 'Archivo Excel adjunto';
@@ -599,11 +602,12 @@ async function startServer() {
       excelSummary = sanitizeString(req.body.excelSummary, 300);
     }
 
+    await storeEvidence(studentId, evidence, oldRefs);
     const nowIso = new Date().toISOString();
     const subId = `${studentId}_p${checkpointId}`;
 
     if (existingSub) {
-      db.prepare(
+      await db.prepare(
         `UPDATE submissions
          SET procedure_text = ?, answers_json = ?, is_validated = ?, validation_score = ?, validation_notes = ?,
              geogebra_image_ref = ?, geogebra_filename = ?, excel_filename = ?, excel_file_ref = ?, excel_summary = ?,
@@ -624,7 +628,7 @@ async function startServer() {
         subId
       );
     } else {
-      db.prepare(
+      await db.prepare(
         `INSERT INTO submissions (
           id, student_id, checkpoint_id, procedure_text, answers_json, is_validated, validation_score,
           validation_notes, geogebra_image_ref, geogebra_filename, excel_filename, excel_file_ref,
@@ -649,11 +653,13 @@ async function startServer() {
       );
     }
 
-    db.prepare('UPDATE students SET last_active_at = ? WHERE id = ?').run(nowIso, studentId);
+    await db.prepare('UPDATE students SET last_active_at = ? WHERE id = ?').run(nowIso, studentId);
 
-    const allSubs = db
+    return await db
       .prepare('SELECT * FROM submissions WHERE student_id = ? ORDER BY checkpoint_id ASC')
       .all(studentId) as Record<string, unknown>[];
+    });
+    if (!allSubs) { res.status(400).json({ error: 'Revisa el formato y tamaño de la captura o del Excel.' }); return; }
 
     broadcastTeachers('submission:updated', { studentId, checkpointId });
 
@@ -661,16 +667,16 @@ async function startServer() {
       validation,
       submissions: allSubs.map(mapSubmissionRow),
     });
-  });
+  }));
 
   // Teacher Admin Auth Status
-  app.get('/api/admin/auth-status', (_req, res) => {
-    res.json(getTeacherAuthStatus());
-  });
+  app.get('/api/admin/auth-status', api(async (_req, res) => {
+    res.json(await getTeacherAuthStatus());
+  }));
 
   // First-run teacher passcode claim (only when env passcode is empty and no hash claimed yet)
-  app.post('/api/admin/claim', (req, res) => {
-    const status = getTeacherAuthStatus();
+  app.post('/api/admin/claim', api(async (req, res) => {
+    const status = await getTeacherAuthStatus();
     if (status.envConfigured || !status.needsSetup) {
       res.status(409).json({ error: 'La clave docente ya fue configurada.' });
       return;
@@ -681,36 +687,36 @@ async function startServer() {
       return;
     }
     const hash = hashPasscode(passcode);
-    db.prepare('INSERT INTO admin_credentials (id, passcode_hash, claimed_at) VALUES (1, ?, ?)').run(
+    await db.prepare('INSERT INTO admin_credentials (id, passcode_hash, claimed_at) VALUES (1, ?, ?)').run(
       hash,
       new Date().toISOString()
     );
     const token = signToken({ sub: 'teacher-admin', role: 'teacher' });
     res.json({ token });
-  });
+  }));
 
   // Teacher Admin Login
-  app.post('/api/admin/login', (req, res) => {
-    const status = getTeacherAuthStatus();
+  app.post('/api/admin/login', api(async (req, res) => {
+    const status = await getTeacherAuthStatus();
     if (status.needsSetup) {
       res.status(409).json({ error: 'Primero debes configurar la clave inicial del docente.' });
       return;
     }
     const passcode = sanitizeString(req.body.passcode, 64);
-    if (!verifyTeacherPasscode(passcode)) {
+    if (!await verifyTeacherPasscode(passcode)) {
       res.status(401).json({ error: 'Clave de docente incorrecta.' });
       return;
     }
     const token = signToken({ sub: 'teacher-admin', role: 'teacher' });
     res.json({ token });
-  });
+  }));
 
   // Teacher Dashboard: full students + submissions + rubric calculation (+200 ready)
-  app.get('/api/admin/dashboard', requireAuth('teacher'), (_req, res) => {
-    const studentsRaw = db
+  app.get('/api/admin/dashboard', requireAuth('teacher'), api(async (_req, res) => {
+    const studentsRaw = await db
       .prepare('SELECT * FROM students ORDER BY group_code ASC, full_name ASC')
       .all() as Record<string, unknown>[];
-    const subsRaw = db
+    const subsRaw = await db
       .prepare('SELECT * FROM submissions ORDER BY checkpoint_id ASC')
       .all() as Record<string, unknown>[];
 
@@ -757,14 +763,14 @@ async function startServer() {
 
     const onlineCount = Array.from(onlinePlayers.values()).filter((p) => p.role === 'student').length;
     res.json({
-      settings: getActivitySettings(),
+      settings: await getActivitySettings(),
       onlineCount,
       rows,
     });
-  });
+  }));
 
   // Teacher: update 3-week timer & activation toggle
-  app.patch('/api/admin/settings', requireAuth('teacher'), (req, res) => {
+  app.patch('/api/admin/settings', requireAuth('teacher'), api(async (req, res) => {
     const isActive = req.body.isActive === false ? 0 : 1;
     const startDateRaw = sanitizeString(req.body.startDate, 40);
     const parsedStart = new Date(startDateRaw);
@@ -775,64 +781,43 @@ async function startServer() {
     const durationDays = Math.max(1, Math.min(90, Math.round(Number(req.body.durationDays || 21))));
     const nowIso = new Date().toISOString();
 
-    db.prepare(
+    await db.prepare(
       'UPDATE settings SET is_active = ?, start_date = ?, duration_days = ?, updated_at = ? WHERE id = 1'
     ).run(isActive, parsedStart.toISOString(), durationDays, nowIso);
 
-    const updated = getActivitySettings();
+    const updated = await getActivitySettings();
     broadcastAll('activity:updated', updated);
     res.json({ settings: updated });
-  });
+  }));
 
   // Teacher: clear students, groups, submissions & uploads to reuse the app for another class
-  app.post('/api/admin/reset-database', requireAuth('teacher'), (req, res) => {
+  app.post('/api/admin/reset-database', requireAuth('teacher'), api(async (req, res) => {
     const resetTimer = Boolean(req.body?.resetTimer);
     const nowIso = new Date().toISOString();
 
     const deletedSubsCount = Number(
-      (db.prepare('SELECT COUNT(*) as c FROM submissions').get() as { c: number }).c || 0
+      (await db.prepare('SELECT COUNT(*) as c FROM submissions').get() as { c: number }).c || 0
     );
     const deletedStudentsCount = Number(
-      (db.prepare('SELECT COUNT(*) as c FROM students').get() as { c: number }).c || 0
+      (await db.prepare('SELECT COUNT(*) as c FROM students').get() as { c: number }).c || 0
     );
 
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare('DELETE FROM submissions').run();
-      db.prepare('DELETE FROM students').run();
-      db.prepare('DELETE FROM groups').run();
-
+    await db.transaction(async () => {
+      await db.prepare('DELETE FROM submissions').run();
+      await db.prepare('DELETE FROM students').run();
+      await db.prepare('DELETE FROM groups').run();
       if (resetTimer) {
-        db.prepare(
+        await db.prepare(
           'UPDATE settings SET is_active = 1, start_date = ?, duration_days = 21, updated_at = ? WHERE id = 1'
         ).run(nowIso, nowIso);
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      console.error('Database reset failed:', err);
-      res.status(500).json({ error: 'No se pudo limpiar la base de datos.' });
-      return;
-    }
-
-    // Remove uploaded GeoGebra/Excel evidence files from disk
-    try {
-      const files = fs.readdirSync(UPLOADS_DIR);
-      for (const file of files) {
-        const target = path.resolve(UPLOADS_DIR, file);
-        if (target.startsWith(UPLOADS_DIR + path.sep)) {
-          fs.unlinkSync(target);
-        }
-      }
-    } catch (err) {
-      console.warn('Partial cleanup of uploads dir:', err);
-    }
+    });
 
     broadcastAll('database:reset', { resetAt: nowIso });
     for (const [id, e] of onlinePlayers) if (e.role === 'student') { disconnect(id); e.ws.close(1000); }
     flush();
 
-    const updatedSettings = getActivitySettings();
+    const updatedSettings = await getActivitySettings();
     if (resetTimer) {
       broadcastAll('activity:updated', updatedSettings);
     }
@@ -843,17 +828,17 @@ async function startServer() {
       deletedSubmissions: deletedSubsCount,
       settings: updatedSettings,
     });
-  });
+  }));
 
   // Teacher: remove a single student and their submissions/uploads
-  app.delete('/api/admin/students/:id', requireAuth('teacher'), (req, res) => {
+  app.delete('/api/admin/students/:id', requireAuth('teacher'), api(async (req, res) => {
     const studentId = sanitizeString(req.params.id, 64);
     if (!studentId) {
       res.status(400).json({ error: 'ID de estudiante inválido.' });
       return;
     }
 
-    const existing = db
+    const existing = await db
       .prepare('SELECT id, full_name, group_code FROM students WHERE id = ?')
       .get(studentId) as { id: string; full_name: string; group_code: string } | undefined;
 
@@ -862,43 +847,13 @@ async function startServer() {
       return;
     }
 
-    const subRefs = db
-      .prepare('SELECT geogebra_image_ref, excel_file_ref FROM submissions WHERE student_id = ?')
-      .all(studentId) as { geogebra_image_ref: string; excel_file_ref: string }[];
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare('DELETE FROM submissions WHERE student_id = ?').run(studentId);
-      db.prepare('DELETE FROM students WHERE id = ?').run(studentId);
-      db.prepare(
+    await db.transaction(async () => {
+      await db.prepare('SELECT id FROM students WHERE id = ? FOR UPDATE').get(studentId);
+      await db.prepare('DELETE FROM students WHERE id = ?').run(studentId);
+      await db.prepare(
         'DELETE FROM groups WHERE group_code = ? AND NOT EXISTS (SELECT 1 FROM students WHERE group_code = ?)'
       ).run(existing.group_code, existing.group_code);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      console.error('Failed to delete student:', err);
-      res.status(500).json({ error: 'No se pudo eliminar al estudiante.' });
-      return;
-    }
-
-    // Remove uploaded GeoGebra/Excel evidence files belonging to this student
-    for (const refRow of subRefs) {
-      for (const refUrl of [refRow.geogebra_image_ref, refRow.excel_file_ref]) {
-        if (refUrl && refUrl.startsWith('/api/uploads/')) {
-          const filename = path.basename(refUrl);
-          if (/^[a-zA-Z0-9_-]+\.(png|jpe?g|webp|xlsx|xls)$/.test(filename)) {
-            const target = path.resolve(UPLOADS_DIR, filename);
-            if (target.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(target)) {
-              try {
-                fs.unlinkSync(target);
-              } catch {
-                // Ignore unlink errors
-              }
-            }
-          }
-        }
-      }
-    }
+    });
 
     const connection = studentConnections.get(studentId);
     if (connection) {
@@ -914,8 +869,14 @@ async function startServer() {
       deletedStudentId: studentId,
       fullName: existing.full_name,
     });
-  });
+  }));
 
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) { next(err); return; }
+    if (err instanceof EvidenceQuota) { res.status(507).json({error: err.message}); return; }
+    console.error('No se pudo completar una operación de almacenamiento.', (err as {code?: string})?.code || 'sin código');
+    res.status(500).json({error: 'No se pudo completar la operación. Vuelve a intentar.'});
+  });
   // Vite middleware in dev, static dist in production
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -937,6 +898,6 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('No se pudo iniciar el servidor de pruebas:', (err as {code?: string})?.code || (err as Error)?.message);
   process.exit(1);
 });
