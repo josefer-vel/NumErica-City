@@ -14,7 +14,7 @@ const pool = new pg.Pool({
       ? readFileSync(new URL('./supabase-root.crt', import.meta.url), 'utf8') : undefined,
   },
   max: 3, connectionTimeoutMillis: 10000, idleTimeoutMillis: 15000,
-  statement_timeout: 12000, application_name: 'numerica_pilot',
+  query_timeout: 12000, keepAlive: true, application_name: 'numerica_pilot',
 });
 pool.on('error', () => console.error('Se interrumpió una conexión inactiva de almacenamiento.'));
 const txContext = new AsyncLocalStorage<PoolClient>();
@@ -25,6 +25,7 @@ async function checkout() {
   try {
     if (!prepared.has(client)) {
       await client.query('SET search_path TO numerica_pilot, pg_catalog');
+      await client.query('SET statement_timeout TO 10000');
       prepared.add(client);
     }
     return client;
@@ -70,8 +71,12 @@ export const db = {
 export class EvidenceQuota extends Error {}
 
 export async function initializeStorage() {
+  console.info('Pilot storage: checking connection.');
+  await pool.query('SELECT 1');
+  console.info('Pilot storage: connection verified; checking schema.');
   await pool.query('CREATE SCHEMA IF NOT EXISTS numerica_pilot');
-  await query(`
+  await db.transaction(async () => {
+    const statements = `
 
   CREATE TABLE IF NOT EXISTS settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -158,11 +163,14 @@ export async function initializeStorage() {
   ALTER TABLE evidence ENABLE ROW LEVEL SECURITY;
   ALTER TABLE evidence_quota ENABLE ROW LEVEL SECURITY;
 
-  `);
+  `.split(';').map(s => s.trim()).filter(Boolean);
+    for (const sql of statements) await query(sql);
+  });
   const now = new Date().toISOString();
   await db.prepare(`INSERT INTO settings
     (id, is_active, start_date, duration_days, teacher_email, updated_at)
     VALUES (1, 1, ?, 21, ?, ?) ON CONFLICT DO NOTHING`).run(now, 'docente@example.invalid', now);
+  console.info('Pilot storage: ready.');
 }
 
 export async function storeEvidence(studentId: string, entries: {filename: string; buffer: Buffer}[], oldRefs: string[]) {
