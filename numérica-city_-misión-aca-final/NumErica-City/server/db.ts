@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { readFileSync } from 'node:fs';
 import pg, { type PoolClient } from 'pg';
 import 'dotenv/config';
 
@@ -8,7 +9,10 @@ const password = process.env.NUMERICA_DB_PASSWORD;
 if (!host || !user || !password) throw Error('Falta la configuración privada de PostgreSQL.');
 const pool = new pg.Pool({
   host, user, password, port: 5432, database: 'postgres',
-  ssl: { rejectUnauthorized: true },
+  ssl: { rejectUnauthorized: true,
+    ca: host.endsWith('.pooler.supabase.com')
+      ? readFileSync(new URL('./supabase-root.crt', import.meta.url), 'utf8') : undefined,
+  },
   max: 3, connectionTimeoutMillis: 10000, idleTimeoutMillis: 15000,
   statement_timeout: 12000, application_name: 'numerica_pilot',
 });
