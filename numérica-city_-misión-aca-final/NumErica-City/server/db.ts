@@ -176,17 +176,32 @@ export async function initializeStorage() {
 export async function storeEvidence(studentId: string, entries: {filename: string; buffer: Buffer}[], oldRefs: string[]) {
   if (entries.length === 0) return;
   if (!txContext.getStore()) throw Error('La escritura de archivos requiere una transacción.');
+  // Serialize only the quota check and write, not the submission queries.
   await query('SELECT id FROM evidence_quota WHERE id = 1 FOR UPDATE');
-  for (const ref of oldRefs) {
-    const name = ref.replace(/^\/api\/uploads\//, '');
-    if (name) await query('DELETE FROM evidence WHERE filename = $1 AND student_id = $2', [name, studentId]);
-  }
-  const bytes = Number((await query('SELECT COALESCE(SUM(octet_length(content)), 0) AS n FROM evidence')).rows[0].n);
-  if (bytes + entries.reduce((sum, e) => sum + e.buffer.length, 0) > 250 * 1024 * 1024) {
+  const names = [...new Set(oldRefs.map(ref => ref.replace(/^\/api\/uploads\//, '')).filter(Boolean))];
+  const size = entries.reduce((sum, e) => sum + e.buffer.length, 0);
+  const args: unknown[] = [studentId, names, size, 250 * 1024 * 1024];
+  const tuples = entries.map(({filename, buffer}) => {
+    const k = args.length + 1;
+    args.push(filename, buffer);
+    return `($${k}::text, $${k+1}::bytea)`;
+  });
+  const result = await query(`
+    WITH removed AS (
+      DELETE FROM evidence WHERE student_id = $1 AND filename = ANY($2::text[])
+      RETURNING octet_length(content) AS bytes
+    ), quota AS (
+      SELECT (SELECT COALESCE(SUM(octet_length(content)), 0) FROM evidence)
+           - (SELECT COALESCE(SUM(bytes), 0) FROM removed)
+           + $3::bigint <= $4::bigint AS ok
+    )
+    INSERT INTO evidence (filename, student_id, content)
+    SELECT incoming.filename, $1, incoming.content
+    FROM (VALUES ${tuples.join(', ')}) incoming(filename, content)
+    CROSS JOIN quota WHERE quota.ok
+  `, args);
+  if (result.rowCount !== entries.length) {
     throw new EvidenceQuota('Se alcanzó el límite de archivos de la prueba.');
-  }
-  for (const file of entries) {
-    await query('INSERT INTO evidence (filename, student_id, content) VALUES ($1, $2, $3)', [file.filename, studentId, file.buffer]);
   }
 }
 

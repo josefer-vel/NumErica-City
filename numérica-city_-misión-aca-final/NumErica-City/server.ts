@@ -602,7 +602,6 @@ async function startServer() {
       excelSummary = sanitizeString(req.body.excelSummary, 300);
     }
 
-    await storeEvidence(studentId, evidence, oldRefs);
     const nowIso = new Date().toISOString();
     const subId = `${studentId}_p${checkpointId}`;
 
@@ -655,9 +654,11 @@ async function startServer() {
 
     await db.prepare('UPDATE students SET last_active_at = ? WHERE id = ?').run(nowIso, studentId);
 
-    return await db
+    const rows = await db
       .prepare('SELECT * FROM submissions WHERE student_id = ? ORDER BY checkpoint_id ASC')
       .all(studentId) as Record<string, unknown>[];
+    await storeEvidence(studentId, evidence, oldRefs);
+    return rows;
     });
     if (!allSubs) { res.status(400).json({ error: 'Revisa el formato y tamaño de la captura o del Excel.' }); return; }
 
@@ -874,7 +875,12 @@ async function startServer() {
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) { next(err); return; }
     if (err instanceof EvidenceQuota) { res.status(507).json({error: err.message}); return; }
-    console.error('No se pudo completar una operación de almacenamiento.', (err as {code?: string})?.code || 'sin código');
+    const dbError = err as {code?: string; message?: string};
+    const cause = dbError?.code || (/timeout exceeded when trying to connect/i.test(dbError?.message || '')
+      ? 'espera de conexión agotada'
+      : /query read timeout|statement timeout/i.test(dbError?.message || '') ? 'espera de consulta agotada'
+      : /connection terminated/i.test(dbError?.message || '') ? 'conexión interrumpida' : 'sin código');
+    console.error('No se pudo completar una operación de almacenamiento.', cause);
     res.status(500).json({error: 'No se pudo completar la operación. Vuelve a intentar.'});
   });
   // Vite middleware in dev, static dist in production
