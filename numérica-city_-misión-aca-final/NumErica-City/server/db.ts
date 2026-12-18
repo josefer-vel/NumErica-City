@@ -6,6 +6,10 @@ import 'dotenv/config';
 const host = process.env.NUMERICA_DB_HOST;
 const user = process.env.NUMERICA_DB_USER;
 const password = process.env.NUMERICA_DB_PASSWORD;
+const schema = process.env.NUMERICA_DB_SCHEMA || 'numerica_curso';
+if (schema !== 'numerica_pilot' && schema !== 'numerica_curso') {
+  throw Error('Esquema de almacenamiento de Numérica City no permitido.');
+}
 if (!host || !user || !password) throw Error('Falta la configuración privada de PostgreSQL.');
 const pool = new pg.Pool({
   host, user, password, port: 5432, database: 'postgres',
@@ -14,7 +18,7 @@ const pool = new pg.Pool({
       ? readFileSync(new URL('./supabase-root.crt', import.meta.url), 'utf8') : undefined,
   },
   max: 3, connectionTimeoutMillis: 10000, idleTimeoutMillis: 15000,
-  query_timeout: 12000, keepAlive: true, application_name: 'numerica_pilot',
+  query_timeout: 12000, keepAlive: true, application_name: schema,
 });
 pool.on('error', () => console.error('Se interrumpió una conexión inactiva de almacenamiento.'));
 const txContext = new AsyncLocalStorage<PoolClient>();
@@ -24,7 +28,7 @@ async function checkout() {
   const client = await pool.connect();
   try {
     if (!prepared.has(client)) {
-      await client.query('SET search_path TO numerica_pilot, pg_catalog');
+      await client.query(`SET search_path TO ${schema}, pg_catalog`);
       await client.query('SET statement_timeout TO 10000');
       prepared.add(client);
     }
@@ -74,7 +78,7 @@ export async function initializeStorage() {
   console.info('Pilot storage: checking connection.');
   await pool.query('SELECT 1');
   console.info('Pilot storage: connection verified; checking schema.');
-  await pool.query('CREATE SCHEMA IF NOT EXISTS numerica_pilot');
+  await pool.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
   await db.transaction(async () => {
     const statements = `
 
@@ -167,9 +171,19 @@ export async function initializeStorage() {
     for (const sql of statements) await query(sql);
   });
   const now = new Date().toISOString();
-  await db.prepare(`INSERT INTO settings
-    (id, is_active, start_date, duration_days, teacher_email, updated_at)
-    VALUES (1, 1, ?, 21, ?, ?) ON CONFLICT DO NOTHING`).run(now, 'docente@example.invalid', now);
+  const existingSettings = await db.prepare('SELECT id FROM settings WHERE id = 1').get();
+  if (!existingSettings) {
+    const start = new Date(process.env.NUMERICA_INITIAL_START || (schema === 'numerica_pilot' ? now : ''));
+    const duration = Number(process.env.NUMERICA_INITIAL_DAYS || (schema === 'numerica_pilot' ? '21' : ''));
+    const active = process.env.NUMERICA_INITIAL_ACTIVE || (schema === 'numerica_pilot' ? '1' : '');
+    if (!Number.isFinite(start.getTime()) || !Number.isInteger(duration) || duration < 1 || duration > 90 ||
+        (active !== '0' && active !== '1')) {
+      throw new Error('Falta la ventana de práctica confirmada para iniciar el almacenamiento del curso.');
+    }
+    await db.prepare(`INSERT INTO settings
+      (id, is_active, start_date, duration_days, teacher_email, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(Number(active), start.toISOString(), duration, 'docente@example.invalid', now);
+  }
   console.info('Pilot storage: ready.');
 }
 
