@@ -1,18 +1,9 @@
 import React from 'react';
-import { BookOpen, CheckCircle2, FileSpreadsheet, FileText, X } from 'lucide-react';
+import { BookOpen, CheckCircle2, FileSpreadsheet, X } from 'lucide-react';
 
 interface Props {
   onClose: () => void;
 }
-
-const RUBRIC_ROWS = [
-  { criterion: 'Trabajo grupal (3 a 5 integrantes y registro de aportes)', weight: '10%', max: '0.50' },
-  { criterion: 'Presentación y entrega (4 puntos de control completos)', weight: '20%', max: '1.00' },
-  { criterion: 'Uso de GeoGebra (4 pantallazos adjuntos de verificación)', weight: '15%', max: '0.75' },
-  { criterion: 'Uso de Excel (evidencia .xlsx con fórmulas editables)', weight: '15%', max: '0.75' },
-  { criterion: 'Procedimiento matemático paso a paso', weight: '20%', max: '1.00' },
-  { criterion: 'Precisión e interpretación de resultados numéricos', weight: '20%', max: '1.00' },
-];
 
 export const RulesAndRubricModal: React.FC<Props> = ({ onClose }) => {
   return (
@@ -22,8 +13,8 @@ export const RulesAndRubricModal: React.FC<Props> = ({ onClose }) => {
           <div className="flex items-center gap-3">
             <BookOpen className="w-5 h-5 text-emerald-400" />
             <div>
-              <h2 className="text-xl font-bold text-white">Guía de Misión y Rúbrica ACA Final</h2>
-              <p className="text-xs text-slate-400">Análisis Numérico · Escala oficial 1.0 a 5.0</p>
+              <h2 className="text-xl font-bold text-white">Guía de práctica · ACA Final</h2>
+              <p className="text-xs text-slate-400">Análisis Numérico · El puntaje del juego no es la nota oficial</p>
             </div>
           </div>
           <button
@@ -54,44 +45,18 @@ export const RulesAndRubricModal: React.FC<Props> = ({ onClose }) => {
             <div className="p-4 rounded-xl bg-slate-800/70 border border-slate-700/70 space-y-2">
               <div className="font-semibold text-white">2. Entrega Obligatoria en Cdigital</div>
               <p className="text-xs leading-relaxed text-slate-300">
-                Al completar los 4 puntos en el juego, debes generar tu informe formal y entregar <strong className="text-emerald-400">dos archivos</strong> en la plataforma Cdigital:
+                Formen equipos de cinco. Al terminar, solo el líder entrega un Excel con los aportes
+                de todos y sus evidencias en C-Digital. No entreguen archivos en el juego.
               </p>
-              <div className="space-y-2 pt-1 text-xs">
-                <div className="flex items-start gap-2">
-                  <FileText className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                  <span><strong className="text-white">Informe PDF:</strong> Generado automáticamente desde el botón de progreso con portada, integrantes, procedimientos y capturas GeoGebra.</span>
-                </div>
-                <div className="flex items-start gap-2">
-                  <FileSpreadsheet className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <span><strong className="text-white">Excel (.xlsx) con fórmulas editables:</strong> Puedes descargar la plantilla base de 4 pestañas, completarla y adjuntarla.</span>
-                </div>
+              <div className="flex items-start gap-2 text-xs">
+                <FileSpreadsheet className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Un Excel por equipo. No se requiere PDF.</span>
               </div>
             </div>
           </div>
 
-          <div>
-            <h3 className="text-base font-semibold text-white mb-3">Rúbrica Oficial de Evaluación (1.0 a 5.0)</h3>
-            <div className="overflow-hidden rounded-xl border border-slate-800">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-800 text-slate-200">
-                  <tr>
-                    <th className="px-4 py-2.5 font-semibold">Criterio de Evaluación</th>
-                    <th className="px-4 py-2.5 font-semibold text-right">Peso</th>
-                    <th className="px-4 py-2.5 font-semibold text-right">Puntaje Máx.</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800 bg-slate-900/60">
-                  {RUBRIC_ROWS.map((row) => (
-                    <tr key={row.criterion}>
-                      <td className="px-4 py-2.5 text-slate-200">{row.criterion}</td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-300">{row.weight}</td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-400 font-semibold">{row.max}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <p>El juego conserva el registro y el avance. El puntaje de práctica parte de 1 y suma
+             hasta un punto por cada estación según su validación.</p>
 
           <div className="flex items-center justify-end gap-3 pt-2">
             <button

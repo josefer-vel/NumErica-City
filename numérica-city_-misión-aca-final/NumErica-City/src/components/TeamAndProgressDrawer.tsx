@@ -1,8 +1,7 @@
-import React, { useState } from 'react';
-import { CheckCircle2, FileSpreadsheet, FileText, Loader2, MapPin, Users, X } from 'lucide-react';
+import React from 'react';
+import { CheckCircle2, FileSpreadsheet, MapPin, Users, X } from 'lucide-react';
 import { downloadStudentExcelTemplate } from '../lib/excelTemplates';
 import { CHECKPOINTS } from '../lib/mathValidation';
-import { generateStudentPdfReport } from '../lib/pdfGenerator';
 import type { CheckpointSubmission, StudentProfile, TeamMember } from '../types';
 import { AvatarSprite } from './AvatarSprite';
 
@@ -21,51 +20,11 @@ export const TeamAndProgressDrawer: React.FC<Props> = ({
   student,
   teamMembers,
   submissions,
-  token,
-  isLocked,
-  onUpdateStudent,
   onOpenCheckpoint,
   onClose,
 }) => {
-  const [contribution, setContribution] = useState(student.contribution);
-  const [savingContrib, setSavingContrib] = useState(false);
-  const [exportingPdf, setExportingPdf] = useState(false);
-  const [contribMsg, setContribMsg] = useState('');
-
   const subMap = new Map(submissions.map((s) => [s.checkpointId, s]));
   const completedCount = submissions.filter((s) => s.isValidated).length;
-
-  const handleSaveContribution = async () => {
-    if (isLocked) return;
-    setSavingContrib(true);
-    setContribMsg('');
-    try {
-      const res = await fetch('/api/student/profile', {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ contribution }),
-      });
-      const data = await res.json();
-      if (res.ok && data.student) {
-        onUpdateStudent(data.student, data.teamMembers);
-        setContribMsg('Aporte guardado para el informe PDF.');
-      }
-    } finally {
-      setSavingContrib(false);
-    }
-  };
-
-  const handleExportPdf = async () => {
-    setExportingPdf(true);
-    try {
-      await generateStudentPdfReport(student, teamMembers, submissions, token);
-    } finally {
-      setExportingPdf(false);
-    }
-  };
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/75">
@@ -91,17 +50,9 @@ export const TeamAndProgressDrawer: React.FC<Props> = ({
           <div className="p-4 rounded-xl bg-slate-800/80 border border-slate-700 space-y-3">
             <div className="text-xs font-semibold text-emerald-400">Entregables Oficiales para Cdigital</div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Genera tu informe PDF formal con tus 4 ejercicios y capturas de GeoGebra, y descarga la plantilla de Excel con fórmulas editables.
+              Guarda los aportes y las capturas en un solo Excel. Solo el líder lo entrega en C-Digital. No se suben archivos al juego.
             </p>
             <div className="flex flex-wrap gap-2.5 pt-1">
-              <button
-                onClick={handleExportPdf}
-                disabled={exportingPdf}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
-              >
-                {exportingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
-                <span>Generar Informe PDF para Cdigital</span>
-              </button>
               <button
                 onClick={() => downloadStudentExcelTemplate(student, teamMembers)}
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
@@ -149,28 +100,7 @@ export const TeamAndProgressDrawer: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Individual contribution */}
-          <div className="space-y-2">
-            <div className="text-xs font-semibold text-slate-300">Tu Aporte Individual en el Equipo</div>
-            <textarea
-              rows={2}
-              value={contribution}
-              onChange={(e) => setContribution(e.target.value)}
-              disabled={isLocked}
-              placeholder="Ej. Desarrollo analítico del punto 1, tablas de RK4 en Excel y verificación en GeoGebra..."
-              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:border-emerald-400 focus:outline-none"
-            />
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] text-emerald-400">{contribMsg}</span>
-              <button
-                onClick={handleSaveContribution}
-                disabled={savingContrib || isLocked}
-                className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white transition-colors"
-              >
-                {savingContrib ? 'Guardando...' : 'Actualizar aporte'}
-              </button>
-            </div>
-          </div>
+
 
           {/* Group Members (3-5 target) */}
           <div className="space-y-2.5">
@@ -180,7 +110,7 @@ export const TeamAndProgressDrawer: React.FC<Props> = ({
                 <span>Integrantes del Grupo {student.groupCode}</span>
               </div>
               <span className="text-xs font-mono text-slate-400 tabular-nums">
-                {teamMembers.length} / 3–5 integrantes
+                {teamMembers.length} / 5 integrantes
               </span>
             </div>
             <div className="space-y-2">
@@ -205,10 +135,10 @@ export const TeamAndProgressDrawer: React.FC<Props> = ({
                 </div>
               ))}
             </div>
-            {teamMembers.length < 3 && (
+            {teamMembers.length < 5 && (
               <div className="flex items-center gap-2 text-[11px] text-amber-300">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Comparte el código {student.groupCode} con tus compañeros para reunir de 3 a 5 integrantes.</span>
+                <span>Comparte el código {student.groupCode} con tus compañeros para reunir cinco integrantes.</span>
               </div>
             )}
           </div>

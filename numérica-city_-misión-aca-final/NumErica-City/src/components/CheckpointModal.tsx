@@ -1,16 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { getEvidenceBlob } from '../lib/evidenceAccess';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
-  FileSpreadsheet,
-  ImagePlus,
   Loader2,
   Save,
   X,
 } from 'lucide-react';
 import { soundFx } from '../game/soundFx';
-import { inspectUploadedExcel } from '../lib/excelTemplates';
 import { CHECKPOINTS, validateCheckpoint } from '../lib/mathValidation';
 import type { CheckpointSubmission } from '../types';
 
@@ -21,40 +17,6 @@ interface Props {
   isLocked: boolean;
   onSaved: (submissions: CheckpointSubmission[]) => void;
   onClose: () => void;
-}
-
-async function compressImageToDataUrl(file: File): Promise<string> {
-  const bitmapUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('No se pudo cargar la imagen'));
-      el.src = bitmapUrl;
-    });
-    const maxDim = 1280;
-    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-    const w = Math.max(1, Math.round(img.width * scale));
-    const h = Math.max(1, Math.round(img.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas no disponible');
-    ctx.drawImage(img, 0, 0, w, h);
-    return canvas.toDataURL('image/jpeg', 0.82);
-  } finally {
-    URL.revokeObjectURL(bitmapUrl);
-  }
-}
-
-async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Error leyendo el archivo'));
-    reader.readAsDataURL(file);
-  });
 }
 
 export const CheckpointModal: React.FC<Props> = ({
@@ -69,27 +31,6 @@ export const CheckpointModal: React.FC<Props> = ({
 
   const [answers, setAnswers] = useState<Record<string, string>>(() => existing?.answers || {});
   const [procedureText, setProcedureText] = useState(() => existing?.procedureText || '');
-  const [newPreview, setGeogebraPreview] = useState('');
-  const [savedPreview, setSavedPreview] = useState('');
-  const geogebraPreview = newPreview || savedPreview;
-  useEffect(() => {
-    setSavedPreview('');
-    const ref = existing?.geogebraImageRef;
-    if (!ref) return;
-    const abort = new AbortController();
-    let objectUrl = '';
-    void getEvidenceBlob(ref, token, abort.signal).then(blob => {
-      if (abort.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob);
-      setSavedPreview(objectUrl);
-    }).catch(() => {});
-    return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [existing?.geogebraImageRef, token]);
-  const [geogebraBase64, setGeogebraBase64] = useState('');
-  const [geogebraFilename, setGeogebraFilename] = useState(() => existing?.geogebraFilename || '');
-  const [excelBase64, setExcelBase64] = useState('');
-  const [excelFilename, setExcelFilename] = useState(() => existing?.excelFilename || '');
-  const [excelSummary, setExcelSummary] = useState(() => existing?.excelSummary || '');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
@@ -102,38 +43,6 @@ export const CheckpointModal: React.FC<Props> = ({
   const setField = (key: string, val: string) => {
     setAnswers((prev) => ({ ...prev, [key]: val }));
     setSavedMsg('');
-  };
-
-  const handleGeogebraUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setErrorMsg('');
-    try {
-      const compressed = await compressImageToDataUrl(file);
-      setGeogebraBase64(compressed);
-      setGeogebraPreview(compressed);
-      setGeogebraFilename(file.name.replace(/\.[^.]+$/, '') + '.jpg');
-    } catch {
-      setErrorMsg('No se pudo procesar la imagen de GeoGebra. Usa formato PNG, JPG o WEBP.');
-    }
-  };
-
-  const handleExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setErrorMsg('');
-    if (!file.name.toLowerCase().endsWith('.xlsx')) {
-      setErrorMsg('Por favor adjunta un archivo en formato Excel (.xlsx) con fórmulas editables.');
-      return;
-    }
-    try {
-      const [{ summary }, b64] = await Promise.all([inspectUploadedExcel(file), fileToBase64(file)]);
-      setExcelBase64(b64);
-      setExcelFilename(file.name);
-      setExcelSummary(summary);
-    } catch {
-      setErrorMsg('No se pudo leer el archivo .xlsx. Verifica que sea un libro de Excel válido.');
-    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -152,11 +61,6 @@ export const CheckpointModal: React.FC<Props> = ({
         body: JSON.stringify({
           procedureText,
           answers,
-          geogebraBase64: geogebraBase64 || undefined,
-          geogebraFilename: geogebraFilename || undefined,
-          excelBase64: excelBase64 || undefined,
-          excelFilename: excelFilename || undefined,
-          excelSummary: excelSummary || undefined,
         }),
       });
       const data = await res.json();
@@ -173,8 +77,6 @@ export const CheckpointModal: React.FC<Props> = ({
         soundFx.playError();
         setSavedMsg('Avance guardado. Revisa los valores numéricos resaltados para completar la validación.');
       }
-      setGeogebraBase64('');
-      setExcelBase64('');
       onSaved(data.submissions);
     } catch {
       soundFx.playError();
@@ -485,60 +387,11 @@ export const CheckpointModal: React.FC<Props> = ({
               />
             </label>
 
-            {/* Uploads: GeoGebra & Excel */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {/* GeoGebra */}
-              <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/70 space-y-2.5">
-                <div className="text-xs font-semibold text-slate-200">Captura de GeoGebra</div>
-                <p className="text-[11px] text-slate-400 leading-snug">{cp.evidenceGuide.geogebra}</p>
-                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white cursor-pointer transition-colors">
-                  <ImagePlus className="w-4 h-4 text-emerald-400" />
-                  <span>{geogebraPreview ? 'Cambiar captura' : 'Subir pantallazo'}</span>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={handleGeogebraUpload}
-                    disabled={isLocked}
-                    className="hidden"
-                  />
-                </label>
-                {geogebraPreview && (
-                  <div className="mt-2 rounded-lg overflow-hidden border border-slate-700 bg-slate-950">
-                    <img
-                      src={geogebraPreview}
-                      alt={`Captura GeoGebra Punto ${cp.id}`}
-                      className="w-full h-28 object-cover"
-                    />
-                    <div className="px-2 py-1 text-[11px] text-slate-400 truncate">
-                      {geogebraFilename || 'Captura adjunta'}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Excel */}
-              <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/70 space-y-2.5">
-                <div className="text-xs font-semibold text-slate-200">Evidencia de Excel (.xlsx)</div>
-                <p className="text-[11px] text-slate-400 leading-snug">{cp.evidenceGuide.excel}</p>
-                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white cursor-pointer transition-colors">
-                  <FileSpreadsheet className="w-4 h-4 text-amber-400" />
-                  <span>{excelFilename ? 'Actualizar .xlsx' : 'Adjuntar archivo .xlsx'}</span>
-                  <input
-                    type="file"
-                    accept=".xlsx"
-                    onChange={handleExcelUpload}
-                    disabled={isLocked}
-                    className="hidden"
-                  />
-                </label>
-                {excelFilename && (
-                  <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] space-y-0.5">
-                    <div className="font-medium text-amber-300 truncate">{excelFilename}</div>
-                    <div className="text-slate-400">{excelSummary}</div>
-                  </div>
-                )}
-              </div>
-            </div>
+            <p className="p-3 rounded-lg bg-slate-800 text-sm text-slate-200">
+              El juego solo conserva el avance y el puntaje de práctica. Guarda el procedimiento
+              y las evidencias en tu Excel. Solo el líder del equipo entrega un archivo en C-Digital.
+              {existing && <> Último puntaje guardado en este punto: {existing.validationScore}%.</>}
+            </p>
 
             {errorMsg && (
               <div className="p-3 rounded-lg bg-rose-950/70 border border-rose-700 text-xs text-rose-200">

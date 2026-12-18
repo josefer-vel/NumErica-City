@@ -40,7 +40,7 @@ export async function downloadStudentExcelTemplate(student: StudentProfile, team
   });
   wsPortada.addRow([]);
   wsPortada.addRow([
-    'INSTRUCCIONES: Completa y personaliza las pestañas manteniendo las fórmulas editables, agrega los gráficos en Excel y entrega este .xlsx junto con tu PDF en Cdigital.',
+    'INSTRUCCIONES: Completa y personaliza las pestañas manteniendo las fórmulas editables, agrega los gráficos en Excel y solo el líder entrega un único Excel con los aportes y las capturas de los cinco integrantes en C-Digital.',
   ]);
 
   // === Sheet 1: Optimización Numérica ===
@@ -201,84 +201,22 @@ export async function downloadTeacherGradesExcel(rows: TeacherStudentRow[]) {
   wb.creator = 'Panel Docente Numérica City';
   wb.created = new Date();
 
-  const ws = wb.addWorksheet('Calificaciones_ACA_Final');
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const ws = wb.addWorksheet('Puntajes_de_practica');
 
-  const header = [
-    'ID / Código Institucional',
-    'Nombre Completo',
-    'Correo',
-    'Grupo',
-    'Integrantes del Grupo',
-    'Puntos Completados',
-    'Estado P1',
-    'Estado P2',
-    'Estado P3',
-    'Estado P4',
-    'Pantallazos GeoGebra (0-4)',
-    'Evidencias Excel (0-4)',
-    'Referencias GeoGebra y Excel',
-    'Trabajo Grupal 10% (0.50)',
-    'Entrega 4 Puntos 20% (1.00)',
-    'Uso GeoGebra 15% (0.75)',
-    'Uso Excel 15% (0.75)',
-    'Procedimiento 20% (1.00)',
-    'Precisión 20% (1.00)',
-    'Nota Final (1.0 - 5.0)',
-  ];
-
-  const headerRow = ws.addRow(header);
+  const headerRow = ws.addRow(['Código','Estudiante','Grupo','Avance','P1','P2','P3','P4','Puntaje de práctica (1–5)']);
   headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
   headerRow.eachCell((cell) => {
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
   });
-
-  rows.forEach((row, idx) => {
-    const rNum = idx + 2;
-    const subMap = new Map(row.submissions.map((s) => [s.checkpointId, s]));
-    const stateLabel = (cpId: 1 | 2 | 3 | 4) => {
-      const s = subMap.get(cpId);
-      if (!s) return 'Pendiente';
-      return s.isValidated ? 'Completado' : `Parcial (${s.validationScore}%)`;
-    };
-
-    const evidenceLinks = row.submissions
-      .map((s) => {
-        const parts: string[] = [];
-        if (s.geogebraImageRef) parts.push(`P${s.checkpointId} GeoGebra: ${origin}${s.geogebraImageRef}`);
-        if (s.excelFileRef) parts.push(`P${s.checkpointId} Excel: ${origin}${s.excelFileRef}`);
-        return parts.join(' | ');
-      })
-      .filter(Boolean)
-      .join(' ; ');
-
-    ws.addRow([
-      row.student.institutionalCode,
-      row.student.fullName,
-      row.student.email,
-      row.student.groupCode,
-      `${row.teamMembersCount} (${row.teamMembersNames.join(', ')})`,
-      `${row.completedCount}/4`,
-      stateLabel(1),
-      stateLabel(2),
-      stateLabel(3),
-      stateLabel(4),
-      row.geogebraCount,
-      row.excelCount,
-      evidenceLinks || 'Sin archivos adjuntos',
-      row.rubric.grupal,
-      row.rubric.entrega,
-      row.rubric.geogebra,
-      row.rubric.excel,
-      row.rubric.procedimiento,
-      row.rubric.precision,
-      { formula: `MAX(1, ROUND(SUM(N${rNum}:S${rNum}), 2))` },
-    ]);
+  rows.forEach(row => {
+    const scores = [1,2,3,4].map(id => {
+      const state = row.submissions.find(s => s.checkpointId === id);
+      return state ? state.validationScore + '%' : 'Pendiente';
+    });
+    ws.addRow([row.student.institutionalCode,row.student.fullName,row.student.groupCode,
+      row.completedCount + '/4',...scores,row.rubric.finalGrade]);
   });
-
-  const widths = [20, 26, 28, 12, 36, 16, 14, 14, 14, 14, 18, 16, 48, 16, 16, 16, 16, 16, 16, 18];
-  ws.columns = widths.map((width) => ({ width }));
-
+  ws.columns = [20,28,15,14,15,15,15,15,30].map(width => ({width}));
   const buffer = await wb.xlsx.writeBuffer();
-  triggerDownload(buffer as ArrayBuffer, `Reporte_Calificaciones_NumericaCity_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  triggerDownload(buffer as ArrayBuffer, `Reporte_Practica_NumericaCity_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }

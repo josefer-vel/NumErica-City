@@ -256,7 +256,7 @@ export const TeacherDashboard: React.FC<Props> = ({
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-4 h-4" />
-            <span>Descargar Reporte de Calificaciones (.xlsx)</span>
+            <span>Descargar Reporte de Práctica (.xlsx)</span>
           </button>
           <button
             onClick={onLogout}
@@ -351,7 +351,7 @@ export const TeacherDashboard: React.FC<Props> = ({
             <div className="text-2xl font-bold font-mono tabular-nums text-emerald-400 mt-1">{stats.completedAll}</div>
           </div>
           <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-            <div className="text-xs text-slate-400">Nota Promedio (1.0–5.0)</div>
+            <div className="text-xs text-slate-400">Puntaje promedio (1.0–5.0)</div>
             <div className="text-2xl font-bold font-mono tabular-nums text-amber-400 mt-1">{stats.avgGrade}</div>
           </div>
         </section>
@@ -429,16 +429,14 @@ export const TeacherDashboard: React.FC<Props> = ({
                   <th className="px-4 py-3 font-semibold">Estudiante</th>
                   <th className="px-4 py-3 font-semibold">Grupo</th>
                   <th className="px-4 py-3 font-semibold text-center">Avance</th>
-                  <th className="px-4 py-3 font-semibold text-center">GeoGebra</th>
-                  <th className="px-4 py-3 font-semibold text-center">Excel</th>
-                  <th className="px-4 py-3 font-semibold text-right">Nota Est.</th>
+                  <th className="px-4 py-3 font-semibold text-right">Puntaje de práctica</th>
                   <th className="px-4 py-3 font-semibold text-right">Acciones</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
                 {filteredRows.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
+                    <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
                       {loading ? 'Cargando registros...' : 'No hay estudiantes que coincidan con el filtro.'}
                     </td>
                   </tr>
@@ -455,12 +453,6 @@ export const TeacherDashboard: React.FC<Props> = ({
                       </td>
                       <td className="px-4 py-3 text-center font-mono tabular-nums font-semibold text-emerald-400">
                         {row.completedCount}/4
-                      </td>
-                      <td className="px-4 py-3 text-center font-mono tabular-nums text-slate-200">
-                        {row.geogebraCount}/4
-                      </td>
-                      <td className="px-4 py-3 text-center font-mono tabular-nums text-slate-200">
-                        {row.excelCount}/4
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums font-bold text-amber-300">
                         {row.rubric.finalGrade.toFixed(2)}
@@ -504,7 +496,7 @@ export const TeacherDashboard: React.FC<Props> = ({
               <div>
                 <h2 className="text-lg font-bold text-white">{selectedRow.student.fullName}</h2>
                 <p className="text-xs text-slate-400 font-mono">
-                  {selectedRow.student.institutionalCode} · Grupo {selectedRow.student.groupCode} · Nota Rúbrica: {selectedRow.rubric.finalGrade.toFixed(2)} / 5.00
+                  {selectedRow.student.institutionalCode} · Grupo {selectedRow.student.groupCode} · Puntaje de práctica: {selectedRow.rubric.finalGrade.toFixed(2)} / 5.00
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -536,14 +528,7 @@ export const TeacherDashboard: React.FC<Props> = ({
                 <div className="text-slate-300">
                   <strong>Aporte individual:</strong> {selectedRow.student.contribution || 'No registrado'}
                 </div>
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-2 font-mono tabular-nums">
-                  <div className="p-2 rounded bg-slate-950">Grupal: {selectedRow.rubric.grupal}</div>
-                  <div className="p-2 rounded bg-slate-950">Entrega: {selectedRow.rubric.entrega}</div>
-                  <div className="p-2 rounded bg-slate-950">GeoGebra: {selectedRow.rubric.geogebra}</div>
-                  <div className="p-2 rounded bg-slate-950">Excel: {selectedRow.rubric.excel}</div>
-                  <div className="p-2 rounded bg-slate-950">Proc.: {selectedRow.rubric.procedimiento}</div>
-                  <div className="p-2 rounded bg-slate-950">Precisión: {selectedRow.rubric.precision}</div>
-                </div>
+
               </div>
 
               {CHECKPOINTS.map((cp) => {
@@ -558,37 +543,7 @@ export const TeacherDashboard: React.FC<Props> = ({
                         {sub ? (sub.isValidated ? 'Validado (100%)' : `Parcial (${sub.validationScore}%)`) : 'Sin entrega'}
                       </span>
                     </div>
-                    {sub && (
-                      <>
-                        <div className="font-mono text-[11px] text-cyan-300">
-                          Respuestas: {JSON.stringify(sub.answers)}
-                        </div>
-                        <p className="text-slate-300 whitespace-pre-wrap">{sub.procedureText || 'Sin procedimiento.'}</p>
-                        <div className="flex flex-wrap items-center gap-4 pt-1">
-                          {sub.geogebraImageRef && (
-                            <button
-                              onClick={() => void openEvidence(sub.geogebraImageRef)}
-                              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>Ver Captura GeoGebra</span>
-                            </button>
-                          )}
-                          {sub.excelFileRef && (
-                            <button
-                              type="button"
-                              onClick={() => void openEvidence(sub.excelFileRef, sub.excelFilename || 'evidencia.xlsx')}
-                              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Descargar Excel ({sub.excelFilename})</span>
-                            </button>
-                          )}
-                          {sub.excelSummary && <span className="text-slate-400">{sub.excelSummary}</span>}
-                          {evidenceError && <p role="alert" className="text-rose-300">{evidenceError}</p>}
-                        </div>
-                      </>
-                    )}
+
                   </div>
                 );
               })}

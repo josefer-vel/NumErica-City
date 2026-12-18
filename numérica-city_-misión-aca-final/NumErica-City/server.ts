@@ -16,7 +16,7 @@ import {
   verifyTeacherPasscode,
   type AuthedRequest,
 } from './server/auth.ts';
-import { db, getActivitySettings, initializeStorage, storeEvidence, EvidenceQuota } from './server/db.ts';
+import { db, getActivitySettings, initializeStorage } from './server/db.ts';
 import { validateCheckpoint } from './src/lib/mathValidation.ts';
 import type { AvatarId, CheckpointSubmission, PeerPlayer, StudentProfile, TeacherStudentRow } from './src/types.ts';
 
@@ -97,93 +97,11 @@ async function getTeamMembers(groupCode: string) {
   }));
 }
 
-function computeStudentRubric(
-  teamMembersCount: number,
-  contribution: string,
-  submissions: CheckpointSubmission[]
-) {
-  // 1. Trabajo grupal (10% = 0.50): 3-5 integrantes y registro de aporte
-  let grupal = 0;
-  if (teamMembersCount >= 3 && teamMembersCount <= 5) {
-    grupal = contribution.trim().length >= 10 ? 0.5 : 0.35;
-  } else if (teamMembersCount >= 2) {
-    grupal = contribution.trim().length >= 10 ? 0.3 : 0.2;
-  } else {
-    grupal = contribution.trim().length >= 10 ? 0.15 : 0.05;
-  }
-
-  // 2. Presentación y entrega (20% = 1.00): 4 puntos completos validados
+function computeStudentRubric(submissions: CheckpointSubmission[]) {
   const validatedCount = submissions.filter((s) => s.isValidated).length;
-  const entrega = Number(((validatedCount / 4) * 1.0).toFixed(2));
-
-  // 3. Uso de GeoGebra (15% = 0.75): 4 pantallazos adjuntos
-  const geogebraCount = submissions.filter((s) => Boolean(s.geogebraImageRef)).length;
-  const geogebra = Number(((geogebraCount / 4) * 0.75).toFixed(2));
-
-  // 4. Uso de Excel (15% = 0.75): 4 evidencias vinculadas
-  const excelCount = submissions.filter((s) => Boolean(s.excelFileRef || s.excelFilename)).length;
-  const excel = Number(((excelCount / 4) * 0.75).toFixed(2));
-
-  // 5. Procedimiento matemático paso a paso (20% = 1.00)
-  const procPoints = submissions.reduce((acc, s) => {
-    const len = s.procedureText.trim().length;
-    if (len >= 120) return acc + 0.25;
-    if (len >= 40) return acc + 0.18;
-    if (len > 0) return acc + 0.08;
-    return acc;
-  }, 0);
-  const procedimiento = Number(Math.min(1.0, procPoints).toFixed(2));
-
-  // 6. Precisión e interpretación de resultados (20% = 1.00)
-  const avgValScore =
-    submissions.length > 0
-      ? submissions.reduce((acc, s) => acc + s.validationScore, 0) / 400
-      : 0;
-  const precision = Number(Math.min(1.0, avgValScore).toFixed(2));
-
-  const rawTotal = grupal + entrega + geogebra + excel + procedimiento + precision;
-  const finalGrade = Number(Math.max(1.0, Math.min(5.0, rawTotal)).toFixed(2));
-
-  return {
-    grupal,
-    entrega,
-    geogebra,
-    excel,
-    procedimiento,
-    precision,
-    finalGrade,
-    geogebraCount,
-    excelCount,
-    validatedCount,
-  };
-}
-
-function prepareUpload(
-  base64Data: string,
-  allowedExts: string[],
-  maxBytes: number,
-  originalName: string
-): { filename: string; refUrl: string; buffer: Buffer } | null {
-  const match = base64Data.match(/^data:([^;]+);base64,([A-Za-z0-9+/=]+)$/);
-  const rawBase64 = match ? match[2] : base64Data;
-  const buffer = Buffer.from(rawBase64, 'base64');
-  if (buffer.length === 0 || buffer.length > maxBytes) {
-    return null;
-  }
-
-  const ext = path.extname(originalName).toLowerCase().replace('.', '');
-  if (!allowedExts.includes(ext)) {
-    return null;
-  }
-
-  // Magic-byte validation for images and zip-based xlsx
-  if (ext === 'png' && buffer.subarray(0, 4).toString('hex') !== '89504e47') return null;
-  if ((ext === 'jpg' || ext === 'jpeg') && buffer.subarray(0, 2).toString('hex') !== 'ffd8') return null;
-  if (ext === 'webp' && buffer.subarray(0, 4).toString('ascii') !== 'RIFF') return null;
-  if (ext === 'xlsx' && buffer.subarray(0, 2).toString('ascii') !== 'PK') return null;
-
-  const safeFilename = `${crypto.randomUUID()}.${ext}`;
-  return { filename: safeFilename, refUrl: `/api/uploads/${safeFilename}`, buffer };
+  const totalScore = submissions.reduce((sum,s) => sum + Math.max(0, Math.min(100,s.validationScore)),0);
+  return { grupal: 0, entrega: 0, geogebra: 0, excel: 0, procedimiento: 0, precision: 0,
+    geogebraCount: 0, excelCount: 0, validatedCount, finalGrade: Number((1 + totalScore/100).toFixed(2)) };
 }
 
 function api(fn: (req: AuthedRequest, res: Response) => Promise<unknown>) {
@@ -192,7 +110,7 @@ function api(fn: (req: AuthedRequest, res: Response) => Promise<unknown>) {
 async function startServer() {
   await initializeStorage();
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '32kb' }));
 
   const httpServer = createServer(app);
   const wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 4096, perMessageDeflate: false });
@@ -405,7 +323,7 @@ async function startServer() {
     const groupCode = sanitizeString(req.body.groupCode, 24).toUpperCase().replace(/\s+/g, '');
     const avatarRaw = sanitizeString(req.body.avatarId, 24);
     const avatarId = (VALID_AVATARS.has(avatarRaw) ? avatarRaw : 'explorer') as AvatarId;
-    const contribution = sanitizeString(req.body.contribution, 400);
+    const contribution = '';
 
     const passcode = typeof req.body.passcode === 'string' ? req.body.passcode : '';
     if (passcode.length < 10 || passcode.length > 72) {
@@ -518,10 +436,7 @@ async function startServer() {
 
     const avatarRaw = sanitizeString(req.body.avatarId, 24);
     const avatarId = VALID_AVATARS.has(avatarRaw) ? avatarRaw : String(existing.avatar_id);
-    const contribution =
-      typeof req.body.contribution === 'string'
-        ? sanitizeString(req.body.contribution, 400)
-        : String(existing.contribution || '');
+    const contribution = String(existing.contribution || '');
     const posX = Number.isFinite(Number(req.body.posX)) ? Number(req.body.posX) : Number(existing.pos_x);
     const posY = Number.isFinite(Number(req.body.posY)) ? Number(req.body.posY) : Number(existing.pos_y);
 
@@ -564,103 +479,17 @@ async function startServer() {
     const validation = validateCheckpoint(checkpointId as 1 | 2 | 3 | 4, cleanAnswers, procedureText);
 
     const allSubs = await db.transaction(async () => {
-    await db.prepare('SELECT id FROM students WHERE id = ? FOR UPDATE').get(studentId);
-    const evidence: { filename: string; buffer: Buffer }[] = [];
-    const oldRefs: string[] = [];
-    const existingSub = await db
-      .prepare('SELECT * FROM submissions WHERE student_id = ? AND checkpoint_id = ?')
-      .get(studentId, checkpointId) as Record<string, unknown> | undefined;
-
-    let geogebraImageRef = existingSub ? String(existingSub.geogebra_image_ref || '') : '';
-    let geogebraFilename = existingSub ? String(existingSub.geogebra_filename || '') : '';
-    let excelFilename = existingSub ? String(existingSub.excel_filename || '') : '';
-    let excelFileRef = existingSub ? String(existingSub.excel_file_ref || '') : '';
-    let excelSummary = existingSub ? String(existingSub.excel_summary || '') : '';
-
-    if (typeof req.body.geogebraBase64 === 'string' && req.body.geogebraBase64.length > 0) {
-      const origName = sanitizeString(req.body.geogebraFilename, 120) || `geogebra_p${checkpointId}.png`;
-      const saved = prepareUpload(req.body.geogebraBase64, ['png', 'jpg', 'jpeg', 'webp'], 3 * 1024 * 1024, origName);
-      if (!saved) {
-        return null;
-      }
-      oldRefs.push(geogebraImageRef); evidence.push(saved);
-      geogebraImageRef = saved.refUrl;
-      geogebraFilename = origName;
-    }
-
-    if (typeof req.body.excelBase64 === 'string' && req.body.excelBase64.length > 0) {
-      const origName = sanitizeString(req.body.excelFilename, 120) || `evidencia_p${checkpointId}.xlsx`;
-      const saved = prepareUpload(req.body.excelBase64, ['xlsx', 'xls'], 5 * 1024 * 1024, origName);
-      if (!saved) {
-        return null;
-      }
-      oldRefs.push(excelFileRef); evidence.push(saved);
-      excelFileRef = saved.refUrl;
-      excelFilename = origName;
-      excelSummary = sanitizeString(req.body.excelSummary, 300) || 'Archivo Excel adjunto';
-    } else if (typeof req.body.excelSummary === 'string' && req.body.excelSummary.length > 0) {
-      excelSummary = sanitizeString(req.body.excelSummary, 300);
-    }
-
-    const nowIso = new Date().toISOString();
-    const subId = `${studentId}_p${checkpointId}`;
-
-    if (existingSub) {
-      await db.prepare(
-        `UPDATE submissions
-         SET procedure_text = ?, answers_json = ?, is_validated = ?, validation_score = ?, validation_notes = ?,
-             geogebra_image_ref = ?, geogebra_filename = ?, excel_filename = ?, excel_file_ref = ?, excel_summary = ?,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(
-        procedureText,
-        JSON.stringify(cleanAnswers),
-        validation.isValid ? 1 : 0,
-        validation.score,
-        validation.summaryMessage,
-        geogebraImageRef,
-        geogebraFilename,
-        excelFilename,
-        excelFileRef,
-        excelSummary,
-        nowIso,
-        subId
-      );
-    } else {
-      await db.prepare(
-        `INSERT INTO submissions (
-          id, student_id, checkpoint_id, procedure_text, answers_json, is_validated, validation_score,
-          validation_notes, geogebra_image_ref, geogebra_filename, excel_filename, excel_file_ref,
-          excel_summary, submitted_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        subId,
-        studentId,
-        checkpointId,
-        procedureText,
-        JSON.stringify(cleanAnswers),
-        validation.isValid ? 1 : 0,
-        validation.score,
-        validation.summaryMessage,
-        geogebraImageRef,
-        geogebraFilename,
-        excelFilename,
-        excelFileRef,
-        excelSummary,
-        nowIso,
-        nowIso
-      );
-    }
-
-    await db.prepare('UPDATE students SET last_active_at = ? WHERE id = ?').run(nowIso, studentId);
-
-    const rows = await db
-      .prepare('SELECT * FROM submissions WHERE student_id = ? ORDER BY checkpoint_id ASC')
-      .all(studentId) as Record<string, unknown>[];
-    await storeEvidence(studentId, evidence, oldRefs);
-    return rows;
+      await db.prepare('SELECT id FROM students WHERE id = ? FOR UPDATE').get(studentId);
+      const now = new Date().toISOString();
+      await db.prepare(`
+        INSERT INTO submissions (id, student_id, checkpoint_id, is_validated, validation_score, submitted_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (student_id, checkpoint_id) DO UPDATE
+        SET is_validated = EXCLUDED.is_validated, validation_score = EXCLUDED.validation_score, updated_at = EXCLUDED.updated_at
+      `).run(`${studentId}_p${checkpointId}`, studentId, checkpointId, validation.isValid ? 1 : 0, validation.score, now, now);
+      await db.prepare('UPDATE students SET last_active_at = ? WHERE id = ?').run(now, studentId);
+      return await db.prepare('SELECT * FROM submissions WHERE student_id = ? ORDER BY checkpoint_id ASC').all(studentId) as Record<string, unknown>[];
     });
-    if (!allSubs) { res.status(400).json({ error: 'Revisa el formato y tamaño de la captura o del Excel.' }); return; }
 
     broadcastTeachers('submission:updated', { studentId, checkpointId });
 
@@ -741,7 +570,7 @@ async function startServer() {
       const student = mapStudentRow(s);
       const submissions = subsByStudent.get(student.id) || [];
       const teamNames = groupMembersMap.get(student.groupCode) || [student.fullName];
-      const rubric = computeStudentRubric(teamNames.length, student.contribution, submissions);
+      const rubric = computeStudentRubric(submissions);
       return {
         student,
         teamMembersCount: teamNames.length,
@@ -874,7 +703,6 @@ async function startServer() {
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) { next(err); return; }
-    if (err instanceof EvidenceQuota) { res.status(507).json({error: err.message}); return; }
     const dbError = err as {code?: string; message?: string};
     const cause = dbError?.code || (/timeout exceeded when trying to connect/i.test(dbError?.message || '')
       ? 'espera de conexión agotada'

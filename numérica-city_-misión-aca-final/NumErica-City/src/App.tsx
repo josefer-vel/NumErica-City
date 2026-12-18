@@ -67,7 +67,6 @@ export default function App() {
   const [institutionalCode, setInstitutionalCode] = useState('');
   const [email, setEmail] = useState('');
   const [groupCode, setGroupCode] = useState('');
-  const [contribution, setContribution] = useState('');
   const [avatarId, setAvatarId] = useState<AvatarId>('explorer');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
@@ -277,7 +276,6 @@ export default function App() {
           email,
           groupCode,
           avatarId,
-          contribution,
         }),
       });
       const data = await res.json();
@@ -461,7 +459,7 @@ export default function App() {
             </h1>
 
             <p className="text-sm md:text-base text-slate-300 leading-relaxed max-w-lg">
-              Recorre la mini ciudad isométrica con tu equipo de 3 a 5 integrantes, resuelve Optimización, Euler, RK4 y Mínimos Cuadrados, adjunta tus capturas de GeoGebra y genera tu informe PDF oficial para Cdigital.
+              Recorre la ciudad con tu equipo de cinco y practica Optimización, Euler, RK4 y Mínimos Cuadrados. Solo el líder entrega el Excel del equipo en C-Digital.
             </p>
 
             {settings.isLocked ? (
@@ -714,16 +712,7 @@ export default function App() {
                 </label>
               </div>
 
-              <label className="block space-y-1">
-                <span className="text-xs text-slate-300">Aporte en el equipo (para el informe PDF)</span>
-                <input
-                  type="text"
-                  value={contribution}
-                  onChange={(e) => setContribution(e.target.value)}
-                  placeholder="Ej. Resolución de Euler y RK4, graficación en GeoGebra y tabla en Excel"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:border-emerald-400 focus:outline-none"
-                />
-              </label>
+              <p className="text-xs text-slate-300">Usa datos ficticios en el juego. Los nombres reales y los aportes del equipo van en el Excel de C-Digital.</p>
 
               {/* Avatar Selector */}
               <div className="space-y-2">
